@@ -49,11 +49,12 @@ func main() {
 
 	st := status.NewStore()
 	sy := syncer.New(client, st, logger, syncer.Options{
-		WarehouseID:    cfg.WarehouseID,
-		ExchangeFile:   cfg.ExchangeFile,
-		ExchangeMaxAge: cfg.ExchangeMaxAge,
-		Workers:        cfg.Workers,
-		BatchSize:      cfg.BatchSize,
+		WarehouseID:       cfg.WarehouseID,
+		ExchangeFile:      cfg.ExchangeFile,
+		ExchangeMaxAge:    cfg.ExchangeMaxAge,
+		Workers:           cfg.Workers,
+		BatchSize:         cfg.BatchSize,
+		RequestsPerSecond: cfg.RequestsPerSecond,
 	}, nil)
 
 	if *once {

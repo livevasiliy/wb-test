@@ -15,10 +15,17 @@ import (
 	"time"
 )
 
-// Stock is one position of a stock update request.
+// Stock is one position of a stock update request. WB accepts stock by chrtId
+// (size ID); uploading by barcode ("sku") is disabled in the sandbox.
 type Stock struct {
-	SKU    string `json:"sku"`
-	Amount int    `json:"amount"`
+	ChrtID int64 `json:"chrtId"`
+	Amount int   `json:"amount"`
+}
+
+// Size links a barcode to the WB size ID that stock is uploaded by.
+type Size struct {
+	ChrtID int64
+	SKU    string
 }
 
 // APIError is returned for HTTP status >= 400.
@@ -61,10 +68,10 @@ func (c *Client) Ping(ctx context.Context) error {
 	return err
 }
 
-// ListSKUs returns every SKU of every card, following the cursor until the end.
-func (c *Client) ListSKUs(ctx context.Context) ([]string, error) {
+// ListSizes returns every (chrtId, barcode) pair of every card, following the cursor.
+func (c *Client) ListSizes(ctx context.Context) ([]Size, error) {
 	const limit = 100
-	var skus []string
+	var sizes []Size
 	cursor := map[string]any{"limit": limit}
 	for {
 		body := map[string]any{
@@ -80,7 +87,8 @@ func (c *Client) ListSKUs(ctx context.Context) ([]string, error) {
 		var page struct {
 			Cards []struct {
 				Sizes []struct {
-					Skus []string `json:"skus"`
+					ChrtID int64    `json:"chrtID"`
+					Skus   []string `json:"skus"`
 				} `json:"sizes"`
 			} `json:"cards"`
 			Cursor struct {
@@ -94,11 +102,13 @@ func (c *Client) ListSKUs(ctx context.Context) ([]string, error) {
 		}
 		for _, card := range page.Cards {
 			for _, size := range card.Sizes {
-				skus = append(skus, size.Skus...)
+				for _, sku := range size.Skus {
+					sizes = append(sizes, Size{ChrtID: size.ChrtID, SKU: sku})
+				}
 			}
 		}
 		if page.Cursor.Total < limit || page.Cursor.NmID == 0 {
-			return skus, nil
+			return sizes, nil
 		}
 		cursor = map[string]any{
 			"limit":     limit,
@@ -110,6 +120,7 @@ func (c *Client) ListSKUs(ctx context.Context) ([]string, error) {
 
 // UpdateStocks sends one batch of stock values to a warehouse.
 func (c *Client) UpdateStocks(ctx context.Context, warehouseID int64, stocks []Stock) error {
+	// Stock is uploaded by chrtId; see Stock.
 	url := c.marketplaceURL + "/api/v3/stocks/" + strconv.FormatInt(warehouseID, 10)
 	_, err := c.do(ctx, http.MethodPut, url, map[string]any{"stocks": stocks})
 	return err

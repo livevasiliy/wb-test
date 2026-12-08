@@ -4,8 +4,10 @@ package syncer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 
@@ -14,16 +16,23 @@ import (
 	"wbsync/internal/wbclient"
 )
 
-// Options are the pass settings taken from config.
+// Options are the pass settings taken from config. Zero values get defaults in New.
 type Options struct {
 	WarehouseID    int64
 	ExchangeFile   string
 	ExchangeMaxAge time.Duration
 	Workers        int
 	BatchSize      int
-	// Backoff bounds for retrying a failed pass. Zero values mean 5s and 60s.
+	// RequestsPerSecond caps the request rate across all workers. Default 2.
+	RequestsPerSecond float64
+	// BackoffMin/BackoffMax bound the wait before retrying after a plain error.
+	// Defaults 5s and 60s.
 	BackoffMin time.Duration
 	BackoffMax time.Duration
+	// RateLimitWait is the first pause after HTTP 429; it doubles up to RateLimitMax.
+	// Defaults 60s and 10m. WB bans the token for repeated 429s, so these are long.
+	RateLimitWait time.Duration
+	RateLimitMax  time.Duration
 }
 
 // Syncer owns one WB client and the shared status store.
@@ -37,11 +46,26 @@ type Syncer struct {
 
 // New creates a syncer. now may be nil (time.Now is used).
 func New(client *wbclient.Client, st *status.Store, log *slog.Logger, opt Options, now func() time.Time) *Syncer {
+	if opt.Workers < 1 {
+		opt.Workers = 20
+	}
+	if opt.BatchSize < 1 {
+		opt.BatchSize = 100
+	}
+	if opt.RequestsPerSecond <= 0 {
+		opt.RequestsPerSecond = 2
+	}
 	if opt.BackoffMin == 0 {
 		opt.BackoffMin = 5 * time.Second
 	}
 	if opt.BackoffMax == 0 {
 		opt.BackoffMax = 60 * time.Second
+	}
+	if opt.RateLimitWait == 0 {
+		opt.RateLimitWait = 60 * time.Second
+	}
+	if opt.RateLimitMax == 0 {
+		opt.RateLimitMax = 10 * time.Minute
 	}
 	if now == nil {
 		now = time.Now
@@ -55,20 +79,25 @@ func (s *Syncer) RunPass(ctx context.Context) error {
 	s.status.Begin("file", s.now())
 	s.log.Info("pass started")
 
+	var sizes []wbclient.Size // fetched once per pass, reused across attempts
 	backoff := s.opt.BackoffMin
+	rateWait := s.opt.RateLimitWait
 	for attempt := 1; ; attempt++ {
 		s.status.Attempt(attempt, nil)
-		items, problems, source, err := s.prepare(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+
+		if sizes == nil {
+			fetched, err := s.client.ListSizes(ctx)
+			if err != nil {
+				wait := nextWait(err, &backoff, &rateWait, s.opt)
+				if !s.retryOrStop(ctx, attempt, fmt.Errorf("list WB sizes: %w", err), wait) {
+					return ctx.Err()
+				}
+				continue
 			}
-			s.retry(ctx, attempt, err, &backoff)
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			continue
+			sizes = fetched
 		}
+
+		items, problems, source := s.prepare(sizes)
 		s.status.SetSource(source)
 
 		updated, sendErr := s.sendAll(ctx, items)
@@ -76,8 +105,8 @@ func (s *Syncer) RunPass(ctx context.Context) error {
 			return ctx.Err()
 		}
 		if sendErr != nil {
-			s.retry(ctx, attempt, sendErr, &backoff)
-			if ctx.Err() != nil {
+			wait := nextWait(sendErr, &backoff, &rateWait, s.opt)
+			if !s.retryOrStop(ctx, attempt, sendErr, wait) {
 				return ctx.Err()
 			}
 			continue
@@ -90,43 +119,59 @@ func (s *Syncer) RunPass(ctx context.Context) error {
 	}
 }
 
-// prepare returns the items to send for this attempt. It reads the file, or,
-// when the file is missing, stale or unreadable, lists all WB SKUs with stock 1.
-func (s *Syncer) prepare(ctx context.Context) ([]wbclient.Stock, []status.Failure, string, error) {
-	res, err := csvsource.ReadFile(s.opt.ExchangeFile, s.opt.ExchangeMaxAge, s.now())
-	if err == nil {
-		items := make([]wbclient.Stock, 0, len(res.Items))
-		for _, it := range res.Items {
-			items = append(items, wbclient.Stock{SKU: it.Barcode, Amount: it.Amount})
+// prepare builds the stock list for one attempt. It reads the exchange file;
+// when the file is missing, stale or unreadable it uses the fallback: stock 1
+// for every size in WB. Barcodes without a WB size are reported as problems.
+func (s *Syncer) prepare(sizes []wbclient.Size) ([]wbclient.Stock, []status.Failure, string) {
+	chrtByBarcode := make(map[string]int64, len(sizes))
+	for _, sz := range sizes {
+		if _, ok := chrtByBarcode[sz.SKU]; !ok {
+			chrtByBarcode[sz.SKU] = sz.ChrtID
 		}
-		failed := make([]status.Failure, 0, len(res.Problems))
-		for _, p := range res.Problems {
-			failed = append(failed, status.Failure{Line: p.Line, Barcode: p.Barcode, Reason: p.Reason})
-		}
-		return items, failed, "file", nil
 	}
-	s.log.Warn("exchange file unusable, using fallback", "file", s.opt.ExchangeFile, "reason", err.Error())
 
-	skus, err := s.client.ListSKUs(ctx)
+	res, err := csvsource.ReadFile(s.opt.ExchangeFile, s.opt.ExchangeMaxAge, s.now())
 	if err != nil {
-		return nil, nil, "fallback", fmt.Errorf("list WB SKUs for fallback: %w", err)
+		s.log.Warn("exchange file unusable, using fallback", "file", s.opt.ExchangeFile, "reason", err.Error())
+		items := make([]wbclient.Stock, 0, len(sizes))
+		for _, sz := range sizes {
+			items = append(items, wbclient.Stock{ChrtID: sz.ChrtID, Amount: 1})
+		}
+		return items, nil, "fallback"
 	}
-	items := make([]wbclient.Stock, 0, len(skus))
-	for _, sku := range skus {
-		items = append(items, wbclient.Stock{SKU: sku, Amount: 1})
+
+	var failed []status.Failure
+	for _, p := range res.Problems {
+		failed = append(failed, status.Failure{Line: p.Line, Barcode: p.Barcode, Reason: p.Reason})
 	}
-	return items, nil, "fallback", nil
+	items := make([]wbclient.Stock, 0, len(res.Items))
+	for _, it := range res.Items {
+		chrt, ok := chrtByBarcode[it.Barcode]
+		if !ok {
+			failed = append(failed, status.Failure{Barcode: it.Barcode, Reason: "баркод не найден в WB"})
+			continue
+		}
+		items = append(items, wbclient.Stock{ChrtID: chrt, Amount: it.Amount})
+	}
+	return items, failed, "file"
 }
 
-// sendAll splits items into batches and sends them with a fixed worker pool.
-// It sends every batch even if some fail, and returns the number of items that
-// were accepted together with the first error (nil if all succeeded).
+// sendAll splits items into batches and sends them with a fixed worker pool,
+// paced to RequestsPerSecond. Without a 429 it sends every batch and returns the
+// number of accepted items with the first error. On HTTP 429 it stops sending
+// new batches at once and returns that 429 error, so the pass waits instead of
+// hammering WB, which bans the token for repeated 429s.
 func (s *Syncer) sendAll(ctx context.Context, items []wbclient.Stock) (int, error) {
 	batches := make(chan []wbclient.Stock)
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	pace := newPacer(s.opt.RequestsPerSecond)
+
 	var (
 		mu       sync.Mutex
 		updated  int
 		firstErr error
+		rateErr  error
 		wg       sync.WaitGroup
 	)
 	for range s.opt.Workers {
@@ -134,28 +179,43 @@ func (s *Syncer) sendAll(ctx context.Context, items []wbclient.Stock) (int, erro
 		go func() {
 			defer wg.Done()
 			for batch := range batches {
+				select {
+				case <-stop:
+					continue
+				default:
+				}
+				if !pace.wait(ctx) {
+					continue
+				}
 				err := s.client.UpdateStocks(ctx, s.opt.WarehouseID, batch)
 				mu.Lock()
-				if err != nil {
+				switch {
+				case err == nil:
+					updated += len(batch)
+				case isRateLimited(err):
+					if rateErr == nil {
+						rateErr = err
+					}
+					stopOnce.Do(func() { close(stop) })
+				default:
 					if firstErr == nil {
 						firstErr = err
 					}
-				} else {
-					updated += len(batch)
 				}
 				mu.Unlock()
 			}
 		}()
 	}
 
+feed:
 	for start := 0; start < len(items); start += s.opt.BatchSize {
 		end := min(start+s.opt.BatchSize, len(items))
 		select {
 		case batches <- items[start:end]:
+		case <-stop:
+			break feed
 		case <-ctx.Done():
-		}
-		if ctx.Err() != nil {
-			break
+			break feed
 		}
 	}
 	close(batches)
@@ -164,20 +224,74 @@ func (s *Syncer) sendAll(ctx context.Context, items []wbclient.Stock) (int, erro
 	if err := ctx.Err(); err != nil {
 		return updated, err
 	}
+	if rateErr != nil {
+		return updated, rateErr
+	}
 	return updated, firstErr
 }
 
-// retry records the failure and sleeps with exponential backoff, capped.
-func (s *Syncer) retry(ctx context.Context, attempt int, err error, backoff *time.Duration) {
-	s.status.Attempt(attempt+1, err)
-	s.log.Warn("pass failed, retrying", "attempt", attempt, "error", err.Error(), "wait", backoff.String())
-	if !sleep(ctx, *backoff) {
-		return
+// nextWait picks the pause before the next attempt. A 429 uses the rate-limit
+// schedule, any other error uses the normal backoff. Both schedules double.
+func nextWait(err error, backoff, rateWait *time.Duration, opt Options) time.Duration {
+	if isRateLimited(err) {
+		w := *rateWait
+		*rateWait = min(*rateWait*2, opt.RateLimitMax)
+		return w
 	}
-	*backoff = min(*backoff*2, s.opt.BackoffMax)
+	w := *backoff
+	*backoff = min(*backoff*2, opt.BackoffMax)
+	return w
+}
+
+// retryOrStop records the failure, waits, and reports whether the pass should
+// continue (false when ctx is cancelled).
+func (s *Syncer) retryOrStop(ctx context.Context, attempt int, err error, wait time.Duration) bool {
+	s.status.Attempt(attempt+1, err)
+	s.log.Warn("pass failed, retrying", "attempt", attempt, "error", err.Error(), "wait", wait.String())
+	if !sleep(ctx, wait) {
+		return false
+	}
+	return ctx.Err() == nil
+}
+
+// pacer spaces requests evenly across all workers.
+type pacer struct {
+	mu       sync.Mutex
+	next     time.Time
+	interval time.Duration
+}
+
+func newPacer(rps float64) *pacer {
+	return &pacer{interval: time.Duration(float64(time.Second) / rps)}
+}
+
+// wait blocks until this caller may send, or ctx is cancelled (returns false).
+func (p *pacer) wait(ctx context.Context) bool {
+	p.mu.Lock()
+	now := time.Now()
+	at := p.next
+	if at.Before(now) {
+		at = now
+	}
+	p.next = at.Add(p.interval)
+	p.mu.Unlock()
+	return sleepUntil(ctx, at)
+}
+
+func isRateLimited(err error) bool {
+	var apiErr *wbclient.APIError
+	return errors.As(err, &apiErr) && apiErr.Status == http.StatusTooManyRequests
 }
 
 func sleep(ctx context.Context, d time.Duration) bool {
+	return sleepUntil(ctx, time.Now().Add(d))
+}
+
+func sleepUntil(ctx context.Context, at time.Time) bool {
+	d := time.Until(at)
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {

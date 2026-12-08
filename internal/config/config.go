@@ -22,8 +22,10 @@ type Config struct {
 	ExchangeMaxAge time.Duration
 	Workers        int
 	BatchSize      int
-	StatusAddr     string
-	LogFile        string
+	// RequestsPerSecond caps the request rate to WB across all workers.
+	RequestsPerSecond float64
+	StatusAddr        string
+	LogFile           string
 }
 
 // Load reads .env (if present) into the process environment without overriding
@@ -61,8 +63,11 @@ func Load(envFile string) (Config, error) {
 	if c.BatchSize, err = getInt("BATCH_SIZE", 100); err != nil {
 		errs = append(errs, err)
 	}
-	if c.Workers < 1 || c.BatchSize < 1 {
-		errs = append(errs, errors.New("WORKERS and BATCH_SIZE must be >= 1"))
+	if c.RequestsPerSecond, err = getFloat("REQUESTS_PER_SECOND", 2); err != nil {
+		errs = append(errs, err)
+	}
+	if c.Workers < 1 || c.BatchSize < 1 || c.RequestsPerSecond <= 0 {
+		errs = append(errs, errors.New("WORKERS, BATCH_SIZE and REQUESTS_PER_SECOND must be > 0"))
 	}
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
@@ -131,6 +136,18 @@ func getInt64(key string, def int64) (int64, error) {
 		return 0, fmt.Errorf("%s: %w", key, err)
 	}
 	return n, nil
+}
+
+func getFloat(key string, def float64) (float64, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	return f, nil
 }
 
 func getDuration(key string, def time.Duration) (time.Duration, error) {

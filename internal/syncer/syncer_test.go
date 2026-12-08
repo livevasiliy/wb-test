@@ -3,6 +3,7 @@ package syncer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -20,18 +21,21 @@ import (
 )
 
 // fakeWB serves the content, marketplace and common endpoints used by the client.
+// Like the sandbox, it rejects stock uploads that identify items by "sku".
 type fakeWB struct {
 	mu        sync.Mutex
-	failFirst int32 // number of stock PUTs to answer with HTTP 500
-	puts      int32
-	received  map[string]int // sku -> amount of accepted updates
-	skus      []string       // returned by cards/list
-	warehouse string         // expected warehouse path segment
-	auth      string         // expected Authorization value
-	badAuth   int32
+	failFirst int32            // number of stock PUTs to answer with HTTP 500
+	rateFirst int32            // number of stock PUTs to answer with HTTP 429
+	puts      int32            // number of stock PUTs received
+	received  map[int64]int    // chrtId -> amount of accepted updates
+	chrt      map[string]int64 // barcode -> chrtId, returned by cards/list
+	warehouse string           // expected warehouse path segment
+	auth      string           // expected Authorization value
+	badAuth   int32            // requests with a wrong Authorization header
+	skuUsed   int32            // requests that used "sku" instead of "chrtId"
 }
 
-func (f *fakeWB) handler(t *testing.T) http.Handler {
+func (f *fakeWB) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ping", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"Status":"OK"}`))
@@ -40,9 +44,11 @@ func (f *fakeWB) handler(t *testing.T) http.Handler {
 		if r.Header.Get("Authorization") != f.auth {
 			atomic.AddInt32(&f.badAuth, 1)
 		}
-		cards := []map[string]any{{"sizes": []map[string]any{}}}
-		for _, sku := range f.skus {
-			cards[0]["sizes"] = append(cards[0]["sizes"].([]map[string]any), map[string]any{"skus": []string{sku}})
+		var cards []map[string]any
+		for sku, chrt := range f.chrt {
+			cards = append(cards, map[string]any{
+				"sizes": []map[string]any{{"chrtID": chrt, "skus": []string{sku}}},
+			})
 		}
 		json.NewEncoder(w).Encode(map[string]any{"cards": cards, "cursor": map[string]any{"total": 0, "nmID": 0}})
 	})
@@ -55,21 +61,39 @@ func (f *fakeWB) handler(t *testing.T) http.Handler {
 			http.Error(w, "wrong warehouse", http.StatusBadRequest)
 			return
 		}
-		if atomic.LoadInt32(&f.failFirst) > 0 {
-			atomic.AddInt32(&f.failFirst, -1)
-			http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
-			return
-		}
 		var body struct {
-			Stocks []wbclient.Stock `json:"stocks"`
+			Stocks []struct {
+				ChrtID *int64  `json:"chrtId"`
+				SKU    *string `json:"sku"`
+				Amount int     `json:"amount"`
+			} `json:"stocks"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		for _, s := range body.Stocks {
+			if s.SKU != nil || s.ChrtID == nil {
+				atomic.AddInt32(&f.skuUsed, 1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"code":"SKUUploadDisabled","message":"Use the 'chrtId' key"}`)
+				return
+			}
+		}
+		if atomic.LoadInt32(&f.rateFirst) > 0 {
+			atomic.AddInt32(&f.rateFirst, -1)
+			http.Error(w, `{"title":"too many requests"}`, http.StatusTooManyRequests)
+			return
+		}
+		if atomic.LoadInt32(&f.failFirst) > 0 {
+			atomic.AddInt32(&f.failFirst, -1)
+			http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
+			return
+		}
 		f.mu.Lock()
 		for _, s := range body.Stocks {
-			f.received[s.SKU] = s.Amount
+			f.received[*s.ChrtID] = s.Amount
 		}
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
@@ -79,7 +103,7 @@ func (f *fakeWB) handler(t *testing.T) http.Handler {
 
 func newFixture(t *testing.T, fw *fakeWB, opt Options) (*Syncer, *status.Store) {
 	t.Helper()
-	srv := httptest.NewServer(fw.handler(t))
+	srv := httptest.NewServer(fw.handler())
 	t.Cleanup(srv.Close)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	client := wbclient.New("tok", srv.URL, srv.URL, srv.URL, logger)
@@ -110,23 +134,39 @@ func writeCSV(t *testing.T, body string, age time.Duration) string {
 	return path
 }
 
+func newWB(chrt map[string]int64) *fakeWB {
+	return &fakeWB{received: map[int64]int{}, warehouse: "42", auth: "tok", chrt: chrt}
+}
+
 func TestPassSendsFileAndReportsProblems(t *testing.T) {
-	fw := &fakeWB{received: map[string]int{}, warehouse: "42", auth: "tok"}
-	path := writeCSV(t, "баркод;остаток\n1;5\n2;7\n3;н/д\n4;2,9\n", 0)
+	fw := newWB(map[string]int64{"1": 101, "2": 102, "3": 103, "4": 104})
+	path := writeCSV(t, "баркод;остаток\n1;5\n2;7\n3;н/д\n4;2,9\n99;4\n", 0)
 	sy, st := newFixture(t, fw, Options{WarehouseID: 42, ExchangeFile: path, ExchangeMaxAge: time.Hour})
 
 	if err := sy.RunPass(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if fw.received["1"] != 5 || fw.received["2"] != 7 || fw.received["4"] != 2 {
+	if fw.skuUsed != 0 {
+		t.Fatalf("%d stock uploads used sku instead of chrtId", fw.skuUsed)
+	}
+	if fw.received[101] != 5 || fw.received[102] != 7 || fw.received[104] != 2 {
 		t.Fatalf("received = %v", fw.received)
 	}
-	if _, ok := fw.received["3"]; ok {
+	if _, ok := fw.received[103]; ok {
 		t.Fatal("invalid row 3 must not be sent")
 	}
 	p := st.Snapshot()
-	if p.Source != "file" || p.Total != 3 || p.Updated != 3 || len(p.Failed) != 1 || p.Running {
+	if p.Source != "file" || p.Total != 3 || p.Updated != 3 || len(p.Failed) != 2 || p.Running {
 		t.Fatalf("pass = %+v", p)
+	}
+	var notFound bool
+	for _, f := range p.Failed {
+		if f.Barcode == "99" && f.Reason == "баркод не найден в WB" {
+			notFound = true
+		}
+	}
+	if !notFound {
+		t.Fatalf("barcode 99 missing from WB must be reported: %+v", p.Failed)
 	}
 	if fw.badAuth != 0 {
 		t.Fatalf("%d requests with wrong Authorization", fw.badAuth)
@@ -134,7 +174,8 @@ func TestPassSendsFileAndReportsProblems(t *testing.T) {
 }
 
 func TestPassRetriesWholeFileOnWBError(t *testing.T) {
-	fw := &fakeWB{received: map[string]int{}, warehouse: "42", auth: "tok", failFirst: 2}
+	fw := newWB(map[string]int64{"1": 101, "2": 102, "3": 103})
+	fw.failFirst = 2
 	path := writeCSV(t, "баркод;остаток\n1;5\n2;7\n3;1\n", 0)
 	sy, st := newFixture(t, fw, Options{WarehouseID: 42, ExchangeFile: path, ExchangeMaxAge: time.Hour, BatchSize: 3})
 
@@ -153,18 +194,15 @@ func TestPassRetriesWholeFileOnWBError(t *testing.T) {
 }
 
 func TestPassFallsBackWhenFileStale(t *testing.T) {
-	fw := &fakeWB{received: map[string]int{}, warehouse: "42", auth: "tok", skus: []string{"9", "8"}}
+	fw := newWB(map[string]int64{"9": 109, "8": 108})
 	path := writeCSV(t, "баркод;остаток\n1;5\n", 2*time.Hour)
 	sy, st := newFixture(t, fw, Options{WarehouseID: 42, ExchangeFile: path, ExchangeMaxAge: time.Hour})
 
 	if err := sy.RunPass(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(fw.received) != 2 || fw.received["9"] != 1 || fw.received["8"] != 1 {
-		t.Fatalf("received = %v, want all WB SKUs with stock 1", fw.received)
-	}
-	if _, ok := fw.received["1"]; ok {
-		t.Fatal("stale file must not be used")
+	if len(fw.received) != 2 || fw.received[109] != 1 || fw.received[108] != 1 {
+		t.Fatalf("received = %v, want every WB size with stock 1", fw.received)
 	}
 	if p := st.Snapshot(); p.Source != "fallback" {
 		t.Fatalf("source = %q, want fallback", p.Source)
@@ -172,7 +210,8 @@ func TestPassFallsBackWhenFileStale(t *testing.T) {
 }
 
 func TestPassCancelStopsRetries(t *testing.T) {
-	fw := &fakeWB{received: map[string]int{}, warehouse: "42", auth: "tok", failFirst: 1 << 30}
+	fw := newWB(map[string]int64{"1": 101})
+	fw.failFirst = 1 << 30
 	path := writeCSV(t, "баркод;остаток\n1;5\n", 0)
 	sy, _ := newFixture(t, fw, Options{WarehouseID: 42, ExchangeFile: path, ExchangeMaxAge: time.Hour,
 		BackoffMin: 10 * time.Millisecond, BackoffMax: 10 * time.Millisecond})
@@ -185,9 +224,10 @@ func TestPassCancelStopsRetries(t *testing.T) {
 }
 
 func TestClientLogsMaskToken(t *testing.T) {
-	fw := &fakeWB{received: map[string]int{}, warehouse: "42", auth: "secret-token", failFirst: 0}
-	srv := httptest.NewServer(fw.handler(t))
+	fw := newWB(map[string]int64{"1": 101})
+	srv := httptest.NewServer(fw.handler())
 	defer srv.Close()
+	fw.auth = "secret-token"
 
 	var logBuf strings.Builder
 	var mu sync.Mutex
@@ -197,15 +237,39 @@ func TestClientLogsMaskToken(t *testing.T) {
 		return logBuf.Write(p)
 	}), nil))
 	client := wbclient.New("secret-token", srv.URL, srv.URL, srv.URL, logger)
-	if err := client.UpdateStocks(context.Background(), 42, []wbclient.Stock{{SKU: "1", Amount: 2}}); err != nil {
+	if err := client.UpdateStocks(context.Background(), 42, []wbclient.Stock{{ChrtID: 101, Amount: 2}}); err != nil {
 		t.Fatal(err)
 	}
 	out := logBuf.String()
 	if strings.Contains(out, "secret-token") {
 		t.Fatalf("token leaked into log: %s", out)
 	}
-	if !strings.Contains(out, "resp_body") || !strings.Contains(out, "req_body") || !strings.Contains(out, "sku") {
+	if !strings.Contains(out, "resp_body") || !strings.Contains(out, "req_body") || !strings.Contains(out, "chrtId") {
 		t.Fatalf("log lacks request/response details: %s", out)
+	}
+}
+
+func TestPassStopsOnRateLimitAndWaits(t *testing.T) {
+	fw := newWB(map[string]int64{"1": 101, "2": 102, "3": 103})
+	fw.rateFirst = 1
+	path := writeCSV(t, "баркод;остаток\n1;5\n2;7\n3;1\n", 0)
+	// One worker and batch size 1: after the first 429 no other batch may be sent
+	// in that attempt, so the total is 1 (rejected) + 3 (second attempt).
+	sy, st := newFixture(t, fw, Options{WarehouseID: 42, ExchangeFile: path, ExchangeMaxAge: time.Hour,
+		Workers: 1, BatchSize: 1, RequestsPerSecond: 1000,
+		RateLimitWait: time.Millisecond, RateLimitMax: 2 * time.Millisecond})
+
+	if err := sy.RunPass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&fw.puts); got != 4 {
+		t.Fatalf("PUT count = %d, want 4 (one 429, then a full pass)", got)
+	}
+	if len(fw.received) != 3 {
+		t.Fatalf("received = %v, want all 3 items", fw.received)
+	}
+	if p := st.Snapshot(); p.Attempt != 2 || p.Updated != 3 {
+		t.Fatalf("pass = %+v, want attempt 2, updated 3", p)
 	}
 }
 
