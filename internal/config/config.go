@@ -64,7 +64,7 @@ func Load(envFile string) (Config, error) {
 	if c.Workers, err = getInt("WORKERS", 20); err != nil {
 		errs = append(errs, err)
 	}
-	if c.BatchSize, err = getInt("BATCH_SIZE", 100); err != nil {
+	if c.BatchSize, err = getInt("BATCH_SIZE", 1000); err != nil {
 		errs = append(errs, err)
 	}
 	if c.RequestsPerSecond, err = getFloat("REQUESTS_PER_SECOND", 1); err != nil {
@@ -72,6 +72,10 @@ func Load(envFile string) (Config, error) {
 	}
 	if c.Workers < 1 || c.BatchSize < 1 || c.RequestsPerSecond <= 0 {
 		errs = append(errs, errors.New("WORKERS, BATCH_SIZE and REQUESTS_PER_SECOND must be > 0"))
+	}
+	if c.BatchSize > 1000 {
+		// WB docs: stocks is an array of 1..1000 items.
+		errs = append(errs, errors.New("BATCH_SIZE must be <= 1000 (WB limit for PUT /api/v3/stocks)"))
 	}
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)

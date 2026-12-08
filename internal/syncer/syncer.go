@@ -53,8 +53,8 @@ func New(client *wbclient.Client, st *status.Store, log *slog.Logger, opt Option
 	if opt.Workers < 1 {
 		opt.Workers = 20
 	}
-	if opt.BatchSize < 1 {
-		opt.BatchSize = 100
+	if opt.BatchSize < 1 || opt.BatchSize > 1000 {
+		opt.BatchSize = 1000 // WB accepts 1..1000 stock items per request
 	}
 	if opt.BackoffMin == 0 {
 		opt.BackoffMin = 5 * time.Second
