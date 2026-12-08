@@ -1,0 +1,298 @@
+import { Fragment, useState } from 'react'
+import { Badge } from '@/components/ui/badge'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { fmtBytes, fmtTime, shortHash, sourceLabel } from '@/lib/format'
+import { usePoll } from '@/lib/api'
+import type { CurrentPass, FileVersion, Failure, Pass, RequestRecord } from '@/types'
+
+interface StatusResp { current: CurrentPass }
+interface ListResp<T> { items: T[] }
+
+export default function App() {
+  const status = usePoll<StatusResp>('/api/status')
+  const passes = usePoll<ListResp<Pass>>('/api/passes?limit=50')
+  const requests = usePoll<ListResp<RequestRecord>>('/api/requests?limit=200')
+  const files = usePoll<ListResp<FileVersion>>('/api/files?limit=50')
+
+  const current = status.data?.current
+  const failedRows = (passes.data?.items ?? []).flatMap((p) =>
+    p.failed.map((f) => ({ passId: p.id, passFinished: p.finished, ...f })),
+  )
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-6 p-4 md:p-8">
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">Остатки Wildberries</h1>
+          <p className="text-sm text-muted-foreground">Синхронизация stocks.csv с WB (FBS)</p>
+        </div>
+        {status.error && <Badge variant="destructive">API недоступен: {status.error}</Badge>}
+      </header>
+
+      <CurrentCard current={current} />
+
+      <Tabs defaultValue="passes">
+        <TabsList className="flex-wrap">
+          <TabsTrigger value="passes">Проходы</TabsTrigger>
+          <TabsTrigger value="failed">Не загружено</TabsTrigger>
+          <TabsTrigger value="files">Файл</TabsTrigger>
+          <TabsTrigger value="requests">Запросы</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="passes">
+          <Card>
+            <CardHeader>
+              <CardTitle>История проходов</CardTitle>
+              <CardDescription>Новые сверху. Учитываются только завершённые проходы.</CardDescription>
+            </CardHeader>
+            <CardContent className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>№</TableHead>
+                    <TableHead>Завершён</TableHead>
+                    <TableHead>Источник</TableHead>
+                    <TableHead className="text-right">Позиций</TableHead>
+                    <TableHead className="text-right">Обновлено</TableHead>
+                    <TableHead className="text-right">Не прошло</TableHead>
+                    <TableHead>Файл (sha256)</TableHead>
+                    <TableHead className="text-right">Попыток</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {(passes.data?.items ?? []).map((p) => (
+                    <TableRow key={p.id}>
+                      <TableCell>{p.id}</TableCell>
+                      <TableCell>{fmtTime(p.finished)}</TableCell>
+                      <TableCell>{sourceLabel(p.source)}</TableCell>
+                      <TableCell className="text-right">{p.total}</TableCell>
+                      <TableCell className="text-right">{p.updated}</TableCell>
+                      <TableCell className="text-right">
+                        <Badge variant={p.failed.length ? 'destructive' : 'secondary'}>{p.failed.length}</Badge>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{shortHash(p.fileHash)}</TableCell>
+                      <TableCell className="text-right">{p.attempts}</TableCell>
+                    </TableRow>
+                  ))}
+                  {!passes.data?.items?.length && <EmptyRow cols={8} text="Проходов пока нет" />}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="failed">
+          <Card>
+            <CardHeader>
+              <CardTitle>Строки, которые не загружены</CardTitle>
+              <CardDescription>
+                Номер строки в stocks.csv, баркод и причина. Новые сверху, по всем проходам.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="overflow-x-auto">
+              <FailedTable rows={failedRows} />
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="files">
+          <Card>
+            <CardHeader>
+              <CardTitle>История файла stocks.csv</CardTitle>
+              <CardDescription>Запись появляется при каждом новом содержимом файла.</CardDescription>
+            </CardHeader>
+            <CardContent className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Впервые замечен</TableHead>
+                    <TableHead>Изменён</TableHead>
+                    <TableHead className="text-right">Размер</TableHead>
+                    <TableHead className="text-right">Строк</TableHead>
+                    <TableHead className="text-right">С ошибками</TableHead>
+                    <TableHead>sha256</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {(files.data?.items ?? []).map((f) => (
+                    <TableRow key={f.hash + f.firstSeen}>
+                      <TableCell>{fmtTime(f.firstSeen)}</TableCell>
+                      <TableCell>{fmtTime(f.modTime)}</TableCell>
+                      <TableCell className="text-right">{fmtBytes(f.size)}</TableCell>
+                      <TableCell className="text-right">{f.rows}</TableCell>
+                      <TableCell className="text-right">{f.problems}</TableCell>
+                      <TableCell className="font-mono text-xs">{shortHash(f.hash)}</TableCell>
+                    </TableRow>
+                  ))}
+                  {!files.data?.items?.length && <EmptyRow cols={6} text="Файл ещё не читался" />}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="requests">
+          <Card>
+            <CardHeader>
+              <CardTitle>История запросов к WB</CardTitle>
+              <CardDescription>Последние 200 запросов. Нажмите строку, чтобы увидеть тела запроса и ответа.</CardDescription>
+            </CardHeader>
+            <CardContent className="overflow-x-auto">
+              <RequestsTable items={requests.data?.items ?? []} />
+            </CardContent>
+          </Card>
+        </TabsContent>
+      </Tabs>
+    </div>
+  )
+}
+
+function CurrentCard({ current }: { current?: CurrentPass }) {
+  if (!current) {
+    return (
+      <Card>
+        <CardContent className="pt-6 text-sm text-muted-foreground">Загрузка состояния…</CardContent>
+      </Card>
+    )
+  }
+  return (
+    <Card>
+      <CardHeader className="flex-row items-center justify-between space-y-0">
+        <CardTitle>Текущий проход</CardTitle>
+        <Badge variant={current.running ? 'default' : 'secondary'}>
+          {current.running ? `идёт, попытка ${current.attempt}` : 'завершён'}
+        </Badge>
+      </CardHeader>
+      <CardContent className="grid grid-cols-2 gap-4 text-sm md:grid-cols-4">
+        <Stat label="Источник" value={sourceLabel(current.source)} />
+        <Stat label="Позиций" value={String(current.total)} />
+        <Stat label="Обновлено" value={String(current.updated)} />
+        <Stat label="Не прошло" value={String(current.failed.length)} />
+        <Stat label="Начат" value={fmtTime(current.started)} />
+        <Stat label="Завершён" value={fmtTime(current.finished)} />
+        {current.lastError && (
+          <div className="col-span-2 md:col-span-4">
+            <p className="text-muted-foreground">Последняя ошибка WB</p>
+            <p className="break-all font-mono text-xs text-destructive">{current.lastError}</p>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  )
+}
+
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <div>
+      <p className="text-muted-foreground">{label}</p>
+      <p className="font-medium">{value}</p>
+    </div>
+  )
+}
+
+function EmptyRow({ cols, text }: { cols: number; text: string }) {
+  return (
+    <TableRow>
+      <TableCell colSpan={cols} className="text-center text-muted-foreground">
+        {text}
+      </TableCell>
+    </TableRow>
+  )
+}
+
+function FailedTable({ rows }: { rows: (Failure & { passId: number; passFinished: string })[] }) {
+  return (
+    <Table>
+      <TableHeader>
+        <TableRow>
+          <TableHead>Проход</TableHead>
+          <TableHead>Завершён</TableHead>
+          <TableHead className="text-right">Строка</TableHead>
+          <TableHead>Баркод</TableHead>
+          <TableHead>Причина</TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {rows.map((r, i) => (
+          <TableRow key={`${r.passId}-${r.line}-${r.barcode}-${i}`}>
+            <TableCell>{r.passId}</TableCell>
+            <TableCell>{fmtTime(r.passFinished)}</TableCell>
+            <TableCell className="text-right">{r.line || '—'}</TableCell>
+            <TableCell className="font-mono text-xs">{r.barcode}</TableCell>
+            <TableCell>{r.reason}</TableCell>
+          </TableRow>
+        ))}
+        {!rows.length && <EmptyRow cols={5} text="Непрошедших строк нет" />}
+      </TableBody>
+    </Table>
+  )
+}
+
+function RequestsTable({ items }: { items: RequestRecord[] }) {
+  const [open, setOpen] = useState<number | null>(null)
+  return (
+    <Table>
+      <TableHeader>
+        <TableRow>
+          <TableHead>Время</TableHead>
+          <TableHead>Метод</TableHead>
+          <TableHead>Адрес</TableHead>
+          <TableHead>Ответ</TableHead>
+          <TableHead className="text-right">мс</TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {items.map((r, i) => (
+          <Fragment key={`${r.time}-${i}`}>
+            <TableRow className="cursor-pointer" onClick={() => setOpen(open === i ? null : i)}>
+              <TableCell>{fmtTime(r.time)}</TableCell>
+              <TableCell>{r.method}</TableCell>
+              <TableCell className="max-w-[320px] truncate font-mono text-xs">{r.url}</TableCell>
+              <TableCell>
+                <StatusBadge status={r.status} error={r.error} />
+              </TableCell>
+              <TableCell className="text-right">{r.durationMs}</TableCell>
+            </TableRow>
+            {open === i && (
+              <TableRow>
+                <TableCell colSpan={5}>
+                  <Details record={r} />
+                </TableCell>
+              </TableRow>
+            )}
+          </Fragment>
+        ))}
+        {!items.length && <EmptyRow cols={5} text="Запросов пока нет" />}
+      </TableBody>
+    </Table>
+  )
+}
+
+function StatusBadge({ status, error }: { status: number; error?: string }) {
+  if (error) return <Badge variant="destructive">ошибка сети</Badge>
+  if (status >= 400) return <Badge variant="destructive">{status}</Badge>
+  return <Badge variant="secondary">{status}</Badge>
+}
+
+function Details({ record }: { record: RequestRecord }) {
+  return (
+    <div className="space-y-3 text-xs">
+      {record.error && <p className="text-destructive">{record.error}</p>}
+      <div>
+        <p className="mb-1 font-medium">Тело запроса</p>
+        <pre className="max-h-64 overflow-auto rounded-md bg-muted p-2 whitespace-pre-wrap break-all">
+          {record.reqBody || '—'}
+        </pre>
+      </div>
+      <div>
+        <p className="mb-1 font-medium">Тело ответа</p>
+        <pre className="max-h-64 overflow-auto rounded-md bg-muted p-2 whitespace-pre-wrap break-all">
+          {record.respBody || '—'}
+        </pre>
+      </div>
+      {record.truncated && <p className="text-muted-foreground">Тела обрезаны до 4000 символов. Полный текст в logs/wbsync.log.</p>}
+    </div>
+  )
+}

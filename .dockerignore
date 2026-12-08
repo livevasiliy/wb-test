@@ -1,0 +1,13 @@
+.git
+.env
+.env.example
+logs
+data
+exchange
+bin
+stocks.csv
+URL.md
+ЗАДАНИЕ.md
+.10x
+web/node_modules
+web/dist

@@ -4,6 +4,9 @@ package csvsource
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +19,7 @@ import (
 
 // Item is one validated stock position ready to send to WB.
 type Item struct {
+	Line    int
 	Barcode string
 	Amount  int
 }
@@ -33,6 +37,8 @@ type Result struct {
 	Items    []Item
 	Problems []Problem
 	ModTime  time.Time
+	Size     int64
+	Hash     string // sha256 of the file content, hex
 }
 
 // ErrStale is returned when the file is missing or older than maxAge.
@@ -48,15 +54,17 @@ func ReadFile(path string, maxAge time.Duration, now time.Time) (Result, error) 
 	if now.Sub(fi.ModTime()) > maxAge {
 		return Result{}, fmt.Errorf("%w: modified %s", ErrStale, fi.ModTime().Format(time.RFC3339))
 	}
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return Result{}, err
 	}
-	defer f.Close()
-	res, err := Parse(f)
+	res, err := Parse(bytes.NewReader(data))
 	if err != nil {
 		return Result{}, err
 	}
+	sum := sha256.Sum256(data)
+	res.Hash = hex.EncodeToString(sum[:])
+	res.Size = int64(len(data))
 	res.ModTime = fi.ModTime()
 	return res, nil
 }
@@ -99,7 +107,7 @@ func Parse(r io.Reader) (Result, error) {
 			continue
 		}
 		index[barcode] = len(res.Items)
-		res.Items = append(res.Items, Item{Barcode: barcode, Amount: amount})
+		res.Items = append(res.Items, Item{Line: lineNo, Barcode: barcode, Amount: amount})
 	}
 	if err := sc.Err(); err != nil {
 		return Result{}, err

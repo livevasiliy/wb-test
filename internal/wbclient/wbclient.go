@@ -53,7 +53,29 @@ type Client struct {
 	gateMu   sync.Mutex
 	gateNext time.Time
 	gateGap  time.Duration
+
+	rec Recorder
 }
+
+// Record is one request/response pair as shown in the request history.
+type Record struct {
+	Time       time.Time
+	Method     string
+	URL        string
+	Status     int // 0 when the request failed before a response
+	DurationMS int64
+	Error      string
+	ReqBody    string
+	RespBody   string
+}
+
+// Recorder receives every request. It must be safe for concurrent use.
+type Recorder interface {
+	RecordRequest(Record)
+}
+
+// SetRecorder attaches a recorder (nil disables recording).
+func (c *Client) SetRecorder(r Recorder) { c.rec = r }
 
 // Throttle limits all requests from this client to rps per second. Zero or
 // negative disables the limit. WB sandbox allows about 1 request per second
@@ -196,6 +218,8 @@ func (c *Client) do(ctx context.Context, method, url string, body any) ([]byte, 
 	if err != nil {
 		c.log.Error("request failed", "method", method, "url", url,
 			"req_headers", headers(req.Header), "req_body", string(reqBody), "error", err.Error())
+		c.record(Record{Time: start, Method: method, URL: url, DurationMS: time.Since(start).Milliseconds(),
+			Error: err.Error(), ReqBody: string(reqBody)})
 		return nil, fmt.Errorf("%s %s: %w", method, url, err)
 	}
 	defer resp.Body.Close()
@@ -215,6 +239,13 @@ func (c *Client) do(ctx context.Context, method, url string, body any) ([]byte, 
 		"duration_ms", time.Since(start).Milliseconds(),
 	)
 
+	rec := Record{Time: start, Method: method, URL: url, Status: resp.StatusCode,
+		DurationMS: time.Since(start).Milliseconds(), ReqBody: string(reqBody), RespBody: string(respBody)}
+	if readErr != nil {
+		rec.Error = readErr.Error()
+	}
+	c.record(rec)
+
 	if resp.StatusCode >= 400 {
 		return nil, &APIError{Method: method, URL: url, Status: resp.StatusCode, Body: string(respBody)}
 	}
@@ -222,6 +253,12 @@ func (c *Client) do(ctx context.Context, method, url string, body any) ([]byte, 
 		return nil, fmt.Errorf("read response %s %s: %w", method, url, readErr)
 	}
 	return respBody, nil
+}
+
+func (c *Client) record(r Record) {
+	if c.rec != nil {
+		c.rec.RecordRequest(r)
+	}
 }
 
 // headers copies header values into a plain map for logging, masking secrets.

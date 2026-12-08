@@ -26,6 +26,8 @@ type Config struct {
 	RequestsPerSecond float64
 	StatusAddr        string
 	LogFile           string
+	HistoryFile       string
+	WebDir            string
 }
 
 // Load reads .env (if present) into the process environment without overriding
@@ -43,6 +45,8 @@ func Load(envFile string) (Config, error) {
 		ExchangeFile:   getenv("EXCHANGE_FILE", "./exchange/stocks.csv"),
 		StatusAddr:     getenv("STATUS_ADDR", "127.0.0.1:8080"),
 		LogFile:        getenv("LOG_FILE", "./logs/wbsync.log"),
+		HistoryFile:    getenv("HISTORY_FILE", "./data/history.jsonl"),
+		WebDir:         getenv("WEB_DIR", "./web/dist"),
 	}
 	if c.Token == "" {
 		errs = append(errs, errors.New("WB_TOKEN is required"))

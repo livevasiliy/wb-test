@@ -3,3 +3,6 @@ logs/
 exchange/
 bin/
 *.zip
+data/
+web/node_modules/
+web/dist/

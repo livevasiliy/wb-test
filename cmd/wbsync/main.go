@@ -17,7 +17,9 @@ import (
 	"syscall"
 	"time"
 
+	"wbsync/internal/api"
 	"wbsync/internal/config"
+	"wbsync/internal/history"
 	"wbsync/internal/status"
 	"wbsync/internal/syncer"
 	"wbsync/internal/wbclient"
@@ -48,8 +50,16 @@ func main() {
 		logger.Warn("WB ping failed, continuing", "error", err.Error())
 	}
 
+	hist, err := history.Open(cfg.HistoryFile)
+	if err != nil {
+		log.Fatalf("history: %v", err)
+	}
+	defer hist.Close()
+	client.SetRecorder(hist)
+
 	st := status.NewStore()
 	sy := syncer.New(client, st, logger, syncer.Options{
+		History:           hist,
 		WarehouseID:       cfg.WarehouseID,
 		ExchangeFile:      cfg.ExchangeFile,
 		ExchangeMaxAge:    cfg.ExchangeMaxAge,
@@ -72,7 +82,12 @@ func main() {
 		return
 	}
 
-	srv := &http.Server{Addr: cfg.StatusAddr, Handler: st.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	webDir := cfg.WebDir
+	if _, err := os.Stat(webDir); err != nil {
+		logger.Warn("web UI not found, serving API only", "dir", webDir)
+		webDir = ""
+	}
+	srv := &http.Server{Addr: cfg.StatusAddr, Handler: api.Handler(st, hist, webDir), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		logger.Info("status page listening", "addr", cfg.StatusAddr)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {

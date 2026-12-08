@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"wbsync/internal/csvsource"
+	"wbsync/internal/history"
 	"wbsync/internal/status"
 	"wbsync/internal/wbclient"
 )
@@ -29,6 +30,8 @@ type Options struct {
 	// Defaults 5s and 60s.
 	BackoffMin time.Duration
 	BackoffMax time.Duration
+	// History receives finished passes and file versions. Optional.
+	History *history.Store
 	// RateLimitWait is the first pause after HTTP 429; it doubles up to RateLimitMax.
 	// Defaults 60s and 10m. WB bans the token for repeated 429s, so these are long.
 	RateLimitWait time.Duration
@@ -75,6 +78,7 @@ func New(client *wbclient.Client, st *status.Store, log *slog.Logger, opt Option
 func (s *Syncer) RunPass(ctx context.Context) error {
 	s.status.Begin("file", s.now())
 	s.log.Info("pass started")
+	started := s.now()
 
 	var sizes []wbclient.Size // fetched once per pass, reused across attempts
 	backoff := s.opt.BackoffMin
@@ -94,8 +98,13 @@ func (s *Syncer) RunPass(ctx context.Context) error {
 			sizes = fetched
 		}
 
-		items, problems, source := s.prepare(sizes)
+		items, problems, source, res := s.prepare(sizes)
 		s.status.SetSource(source)
+		hash := ""
+		if res != nil {
+			hash = res.Hash
+			s.observeFile(res)
+		}
 
 		updated, sendErr := s.sendAll(ctx, items)
 		if ctx.Err() != nil {
@@ -110,6 +119,7 @@ func (s *Syncer) RunPass(ctx context.Context) error {
 		}
 
 		s.status.Finish(s.now(), len(items), updated, problems)
+		s.recordPass(started, attempt, source, hash, len(items), updated, problems)
 		s.log.Info("pass finished", "source", source, "attempts", attempt,
 			"total", len(items), "updated", updated, "failed", len(problems))
 		return nil
@@ -119,7 +129,7 @@ func (s *Syncer) RunPass(ctx context.Context) error {
 // prepare builds the stock list for one attempt. It reads the exchange file;
 // when the file is missing, stale or unreadable it uses the fallback: stock 1
 // for every size in WB. Barcodes without a WB size are reported as problems.
-func (s *Syncer) prepare(sizes []wbclient.Size) ([]wbclient.Stock, []status.Failure, string) {
+func (s *Syncer) prepare(sizes []wbclient.Size) ([]wbclient.Stock, []status.Failure, string, *csvsource.Result) {
 	chrtByBarcode := make(map[string]int64, len(sizes))
 	for _, sz := range sizes {
 		if _, ok := chrtByBarcode[sz.SKU]; !ok {
@@ -134,7 +144,7 @@ func (s *Syncer) prepare(sizes []wbclient.Size) ([]wbclient.Stock, []status.Fail
 		for _, sz := range sizes {
 			items = append(items, wbclient.Stock{ChrtID: sz.ChrtID, Amount: 1})
 		}
-		return items, nil, "fallback"
+		return items, nil, "fallback", nil
 	}
 
 	var failed []status.Failure
@@ -145,12 +155,47 @@ func (s *Syncer) prepare(sizes []wbclient.Size) ([]wbclient.Stock, []status.Fail
 	for _, it := range res.Items {
 		chrt, ok := chrtByBarcode[it.Barcode]
 		if !ok {
-			failed = append(failed, status.Failure{Barcode: it.Barcode, Reason: "баркод не найден в WB"})
+			failed = append(failed, status.Failure{Line: it.Line, Barcode: it.Barcode, Reason: "баркод не найден в WB"})
 			continue
 		}
 		items = append(items, wbclient.Stock{ChrtID: chrt, Amount: it.Amount})
 	}
-	return items, failed, "file"
+	return items, failed, "file", &res
+}
+
+// observeFile records the file version if its content changed since the last pass.
+func (s *Syncer) observeFile(res *csvsource.Result) {
+	if s.opt.History == nil {
+		return
+	}
+	s.opt.History.ObserveFile(history.FileVersion{
+		Hash:     res.Hash,
+		Size:     res.Size,
+		ModTime:  res.ModTime,
+		Rows:     len(res.Items) + len(res.Problems),
+		Problems: len(res.Problems),
+	}, s.now())
+}
+
+// recordPass stores a finished pass with its unsent rows and their reasons.
+func (s *Syncer) recordPass(started time.Time, attempts int, source, hash string, total, updated int, failed []status.Failure) {
+	if s.opt.History == nil {
+		return
+	}
+	rows := make([]history.Failure, 0, len(failed))
+	for _, f := range failed {
+		rows = append(rows, history.Failure{Line: f.Line, Barcode: f.Barcode, Reason: f.Reason})
+	}
+	s.opt.History.AddPass(history.Pass{
+		Started:  started,
+		Finished: s.now(),
+		Source:   source,
+		Attempts: attempts,
+		Total:    total,
+		Updated:  updated,
+		FileHash: hash,
+		Failed:   rows,
+	})
 }
 
 // sendAll splits items into batches and sends them with a fixed worker pool,

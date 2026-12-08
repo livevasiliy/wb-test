@@ -1,0 +1,18 @@
+# Запуск: docker compose up -d --build
+# Интерфейс: http://127.0.0.1:8080
+#
+# Файл выгрузки склада кладётся в ./exchange/stocks.csv (монтируется только для чтения).
+# Логи, история и данные хранятся в ./logs и ./data.
+services:
+  wbsync:
+    build: .
+    image: wbsync:latest
+    env_file: .env
+    ports:
+      # Только локальный адрес: страница без авторизации.
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./exchange:/app/exchange:ro
+      - ./logs:/app/logs
+      - ./data:/app/data
+    restart: unless-stopped

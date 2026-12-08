@@ -2,7 +2,28 @@
 
 Сервис раз в минуту читает `exchange/stocks.csv` (колонки `баркод;остаток`) и выставляет остатки на WB через API продавца. Дизайн: `.10x/specs/2026-12-08-wb-stock-sync-design.md`, решение о стеке: `.10x/adrs/001-go-stdlib-stock-sync.md`.
 
-## Запуск
+## Запуск в Docker
+
+```sh
+cp .env.example .env          # WB_TOKEN, WB_WAREHOUSE_ID
+mkdir -p exchange && cp /путь/к/выгрузке/stocks.csv exchange/
+docker compose up -d --build
+```
+
+Интерфейс: http://127.0.0.1:8080 (историю проходов, непрошедшие строки, версии файла и запросы к WB).
+Данные: `./logs` (полный лог), `./data/history.jsonl` (история для интерфейса).
+
+## Разработка интерфейса
+
+```sh
+cd web
+npm install
+npm run dev        # http://localhost:5173, /api проксируется на 127.0.0.1:8080
+```
+
+Сборка: `npm run build` создаёт `web/dist`, которую Go отдаёт при `WEB_DIR`.
+
+## Запуск без Docker
 
 Нужен Go 1.22+ для сборки.
 
@@ -35,6 +56,8 @@ go build -o bin/wbsync ./cmd/wbsync
 | `REQUESTS_PER_SECOND` | `1` | ограничение частоты запросов к WB (песочница: 1 запрос/с суммарно для методов маркетплейса) |
 | `STATUS_ADDR` | `127.0.0.1:8080` | адрес страницы статуса |
 | `LOG_FILE` | `./logs/wbsync.log` | файл лога |
+| `HISTORY_FILE` | `./data/history.jsonl` | история проходов, запросов и версий файла |
+| `WEB_DIR` | `./web/dist` | собранный интерфейс (если папки нет, отдаётся только API) |
 
 Значения читаются из окружения; `.env` подхватывается, если переменная в окружении не задана.
 
