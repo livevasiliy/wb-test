@@ -8,6 +8,10 @@ services:
     build: .
     image: wbsync:latest
     env_file: .env
+    # environment overrides env_file: inside the container the status page must
+    # listen on all interfaces, or the published port returns an empty reply.
+    environment:
+      STATUS_ADDR: 0.0.0.0:8080
     ports:
       # Только локальный адрес: страница без авторизации.
       - "127.0.0.1:8080:8080"
