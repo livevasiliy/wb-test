@@ -1,0 +1,5 @@
+.env
+logs/
+exchange/
+bin/
+*.zip

@@ -1,0 +1,109 @@
+// Command wbsync pushes warehouse stock levels from stocks.csv to Wildberries.
+//
+//	wbsync          run forever: one pass per minute, status page on STATUS_ADDR
+//	wbsync -once    run a single pass and exit (used for the "Проверка" step)
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"wbsync/internal/config"
+	"wbsync/internal/status"
+	"wbsync/internal/syncer"
+	"wbsync/internal/wbclient"
+)
+
+func main() {
+	once := flag.Bool("once", false, "run one pass and exit")
+	envFile := flag.String("env", ".env", "path to .env file (optional)")
+	flag.Parse()
+
+	cfg, err := config.Load(*envFile)
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+
+	logger, closeLog, err := openLogger(cfg.LogFile)
+	if err != nil {
+		log.Fatalf("log: %v", err)
+	}
+	defer closeLog()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	client := wbclient.New(cfg.Token, cfg.ContentURL, cfg.MarketplaceURL, cfg.CommonURL, logger)
+	if err := client.Ping(ctx); err != nil {
+		logger.Warn("WB ping failed, continuing", "error", err.Error())
+	}
+
+	st := status.NewStore()
+	sy := syncer.New(client, st, logger, syncer.Options{
+		WarehouseID:    cfg.WarehouseID,
+		ExchangeFile:   cfg.ExchangeFile,
+		ExchangeMaxAge: cfg.ExchangeMaxAge,
+		Workers:        cfg.Workers,
+		BatchSize:      cfg.BatchSize,
+	}, nil)
+
+	if *once {
+		if err := sy.RunPass(ctx); err != nil {
+			logger.Error("pass aborted", "error", err.Error())
+			fmt.Fprintln(os.Stderr, "pass aborted:", err)
+			os.Exit(1)
+		}
+		p := st.Snapshot()
+		fmt.Printf("pass done: source=%s total=%d updated=%d failed=%d\n", p.Source, p.Total, p.Updated, len(p.Failed))
+		for _, f := range p.Failed {
+			fmt.Printf("  line %d  %s  %s\n", f.Line, f.Barcode, f.Reason)
+		}
+		return
+	}
+
+	srv := &http.Server{Addr: cfg.StatusAddr, Handler: st.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		logger.Info("status page listening", "addr", cfg.StatusAddr)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Error("status server stopped", "error", err.Error())
+		}
+	}()
+	defer srv.Shutdown(context.Background())
+
+	for {
+		if err := sy.RunPass(ctx); err != nil {
+			logger.Info("shutting down", "reason", err.Error())
+			return
+		}
+		// Start the next pass at the next minute boundary. Ticks missed during a
+		// long pass are dropped, not queued.
+		next := time.Now().Truncate(time.Minute).Add(time.Minute)
+		select {
+		case <-time.After(time.Until(next)):
+		case <-ctx.Done():
+			logger.Info("shutting down")
+			return
+		}
+	}
+}
+
+// openLogger writes JSON log records to path, creating its directory if needed.
+func openLogger(path string) (*slog.Logger, func(), error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, nil, err
+	}
+	return slog.New(slog.NewJSONHandler(f, &slog.HandlerOptions{Level: slog.LevelInfo})), func() { f.Close() }, nil
+}

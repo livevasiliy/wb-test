@@ -1,0 +1,188 @@
+// Package wbclient talks to the Wildberries seller API and logs every request and
+// response in full (the Authorization header is masked).
+package wbclient
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Stock is one position of a stock update request.
+type Stock struct {
+	SKU    string `json:"sku"`
+	Amount int    `json:"amount"`
+}
+
+// APIError is returned for HTTP status >= 400.
+type APIError struct {
+	Method string
+	URL    string
+	Status int
+	Body   string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("%s %s: HTTP %d: %s", e.Method, e.URL, e.Status, truncate(e.Body, 300))
+}
+
+// Client is a WB API client. Its base URLs come from config.
+type Client struct {
+	token          string
+	contentURL     string
+	marketplaceURL string
+	commonURL      string
+	http           *http.Client
+	log            *slog.Logger
+}
+
+// New creates a client. logger receives one record per request/response pair.
+func New(token, contentURL, marketplaceURL, commonURL string, logger *slog.Logger) *Client {
+	return &Client{
+		token:          token,
+		contentURL:     strings.TrimRight(contentURL, "/"),
+		marketplaceURL: strings.TrimRight(marketplaceURL, "/"),
+		commonURL:      strings.TrimRight(commonURL, "/"),
+		http:           &http.Client{Timeout: 60 * time.Second},
+		log:            logger,
+	}
+}
+
+// Ping calls the common-api health endpoint.
+func (c *Client) Ping(ctx context.Context) error {
+	_, err := c.do(ctx, http.MethodGet, c.commonURL+"/ping", nil)
+	return err
+}
+
+// ListSKUs returns every SKU of every card, following the cursor until the end.
+func (c *Client) ListSKUs(ctx context.Context) ([]string, error) {
+	const limit = 100
+	var skus []string
+	cursor := map[string]any{"limit": limit}
+	for {
+		body := map[string]any{
+			"settings": map[string]any{
+				"cursor": cursor,
+				"filter": map[string]any{"withPhoto": -1},
+			},
+		}
+		raw, err := c.do(ctx, http.MethodPost, c.contentURL+"/content/v2/get/cards/list", body)
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Cards []struct {
+				Sizes []struct {
+					Skus []string `json:"skus"`
+				} `json:"sizes"`
+			} `json:"cards"`
+			Cursor struct {
+				UpdatedAt string `json:"updatedAt"`
+				NmID      int64  `json:"nmID"`
+				Total     int    `json:"total"`
+			} `json:"cursor"`
+		}
+		if err := json.Unmarshal(raw, &page); err != nil {
+			return nil, fmt.Errorf("decode cards page: %w", err)
+		}
+		for _, card := range page.Cards {
+			for _, size := range card.Sizes {
+				skus = append(skus, size.Skus...)
+			}
+		}
+		if page.Cursor.Total < limit || page.Cursor.NmID == 0 {
+			return skus, nil
+		}
+		cursor = map[string]any{
+			"limit":     limit,
+			"updatedAt": page.Cursor.UpdatedAt,
+			"nmID":      page.Cursor.NmID,
+		}
+	}
+}
+
+// UpdateStocks sends one batch of stock values to a warehouse.
+func (c *Client) UpdateStocks(ctx context.Context, warehouseID int64, stocks []Stock) error {
+	url := c.marketplaceURL + "/api/v3/stocks/" + strconv.FormatInt(warehouseID, 10)
+	_, err := c.do(ctx, http.MethodPut, url, map[string]any{"stocks": stocks})
+	return err
+}
+
+// do performs one request, logs it and returns the response body on success.
+func (c *Client) do(ctx context.Context, method, url string, body any) ([]byte, error) {
+	var reqBody []byte
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		reqBody = b
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", c.token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	start := time.Now()
+	resp, err := c.http.Do(req)
+	if err != nil {
+		c.log.Error("request failed", "method", method, "url", url,
+			"req_headers", headers(req.Header), "req_body", string(reqBody), "error", err.Error())
+		return nil, fmt.Errorf("%s %s: %w", method, url, err)
+	}
+	defer resp.Body.Close()
+	respBody, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		respBody = append(respBody, []byte("\n<read error: "+readErr.Error()+">")...)
+	}
+
+	c.log.Info("request",
+		"method", method,
+		"url", url,
+		"req_headers", headers(req.Header),
+		"req_body", string(reqBody),
+		"status", resp.StatusCode,
+		"resp_headers", headers(resp.Header),
+		"resp_body", string(respBody),
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+
+	if resp.StatusCode >= 400 {
+		return nil, &APIError{Method: method, URL: url, Status: resp.StatusCode, Body: string(respBody)}
+	}
+	if readErr != nil {
+		return nil, fmt.Errorf("read response %s %s: %w", method, url, readErr)
+	}
+	return respBody, nil
+}
+
+// headers copies header values into a plain map for logging, masking secrets.
+func headers(h http.Header) map[string]string {
+	out := make(map[string]string, len(h))
+	for k, v := range h {
+		if strings.EqualFold(k, "Authorization") {
+			out[k] = "***"
+			continue
+		}
+		out[k] = strings.Join(v, ", ")
+	}
+	return out
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}

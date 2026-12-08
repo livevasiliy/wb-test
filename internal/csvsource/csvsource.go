@@ -1,0 +1,125 @@
+// Package csvsource reads the warehouse stock export (`баркод;остаток`) and applies
+// the validation rules from the design spec.
+package csvsource
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Item is one validated stock position ready to send to WB.
+type Item struct {
+	Barcode string
+	Amount  int
+}
+
+// Problem describes a line that could not be sent, with its reason.
+type Problem struct {
+	Line    int
+	Barcode string
+	Reason  string
+}
+
+// Result is a parsed file: sendable items (duplicates collapsed, last value wins)
+// and the problems found along the way.
+type Result struct {
+	Items    []Item
+	Problems []Problem
+	ModTime  time.Time
+}
+
+// ErrStale is returned when the file is missing or older than maxAge.
+var ErrStale = errors.New("exchange file is missing or stale")
+
+// ReadFile checks the file age and parses it. If the file is missing or older
+// than maxAge, it returns ErrStale so the caller can switch to fallback.
+func ReadFile(path string, maxAge time.Duration, now time.Time) (Result, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return Result{}, fmt.Errorf("%w: %v", ErrStale, err)
+	}
+	if now.Sub(fi.ModTime()) > maxAge {
+		return Result{}, fmt.Errorf("%w: modified %s", ErrStale, fi.ModTime().Format(time.RFC3339))
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return Result{}, err
+	}
+	defer f.Close()
+	res, err := Parse(f)
+	if err != nil {
+		return Result{}, err
+	}
+	res.ModTime = fi.ModTime()
+	return res, nil
+}
+
+// Parse reads the CSV from r. The first line is a header and is skipped.
+// Lines use ';' as separator, may have CRLF endings, and may have trailing blanks.
+func Parse(r io.Reader) (Result, error) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+
+	var res Result
+	index := make(map[string]int) // barcode -> position in res.Items
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		if lineNo == 1 {
+			continue // header
+		}
+		line := strings.TrimSpace(strings.TrimRight(sc.Text(), "\r"))
+		if line == "" {
+			continue
+		}
+		barcode, raw, ok := strings.Cut(line, ";")
+		barcode = strings.TrimSpace(barcode)
+		if !ok {
+			res.Problems = append(res.Problems, Problem{Line: lineNo, Barcode: barcode, Reason: "нет разделителя ';'"})
+			continue
+		}
+		if barcode == "" {
+			res.Problems = append(res.Problems, Problem{Line: lineNo, Reason: "пустой баркод"})
+			continue
+		}
+		amount, err := parseAmount(strings.TrimSpace(raw))
+		if err != nil {
+			res.Problems = append(res.Problems, Problem{Line: lineNo, Barcode: barcode, Reason: err.Error()})
+			continue
+		}
+		if pos, dup := index[barcode]; dup {
+			res.Items[pos].Amount = amount // last value wins
+			continue
+		}
+		index[barcode] = len(res.Items)
+		res.Items = append(res.Items, Item{Barcode: barcode, Amount: amount})
+	}
+	if err := sc.Err(); err != nil {
+		return Result{}, err
+	}
+	return res, nil
+}
+
+// parseAmount accepts integers and decimals with '.' or ',' (rounded down).
+// Empty, non-numeric (including "н/д") and negative values are errors.
+func parseAmount(s string) (int, error) {
+	if s == "" {
+		return 0, errors.New("пустой остаток")
+	}
+	s = strings.ReplaceAll(s, ",", ".")
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, fmt.Errorf("остаток не число: %q", s)
+	}
+	if f < 0 {
+		return 0, fmt.Errorf("отрицательный остаток: %v", f)
+	}
+	return int(math.Floor(f)), nil
+}

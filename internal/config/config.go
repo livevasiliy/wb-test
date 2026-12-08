@@ -1,0 +1,146 @@
+// Package config loads service settings from environment variables and an optional .env file.
+package config
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config holds all runtime settings. See .10x/specs for the meaning of each field.
+type Config struct {
+	Token          string
+	ContentURL     string
+	MarketplaceURL string
+	CommonURL      string
+	WarehouseID    int64
+	ExchangeFile   string
+	ExchangeMaxAge time.Duration
+	Workers        int
+	BatchSize      int
+	StatusAddr     string
+	LogFile        string
+}
+
+// Load reads .env (if present) into the process environment without overriding
+// variables already set, then builds Config from the environment.
+func Load(envFile string) (Config, error) {
+	if err := loadDotEnv(envFile); err != nil {
+		return Config{}, err
+	}
+	var errs []error
+	c := Config{
+		Token:          os.Getenv("WB_TOKEN"),
+		ContentURL:     getenv("WB_CONTENT_URL", "https://content-api.essentq.ru"),
+		MarketplaceURL: getenv("WB_MARKETPLACE_URL", "https://marketplace-api.essentq.ru"),
+		CommonURL:      getenv("WB_COMMON_URL", "https://common-api.essentq.ru"),
+		ExchangeFile:   getenv("EXCHANGE_FILE", "./exchange/stocks.csv"),
+		StatusAddr:     getenv("STATUS_ADDR", "127.0.0.1:8080"),
+		LogFile:        getenv("LOG_FILE", "./logs/wbsync.log"),
+	}
+	if c.Token == "" {
+		errs = append(errs, errors.New("WB_TOKEN is required"))
+	}
+
+	var err error
+	if c.WarehouseID, err = getInt64("WB_WAREHOUSE_ID", 0); err != nil {
+		errs = append(errs, err)
+	} else if c.WarehouseID == 0 {
+		errs = append(errs, errors.New("WB_WAREHOUSE_ID is required"))
+	}
+	if c.ExchangeMaxAge, err = getDuration("EXCHANGE_MAX_AGE", time.Hour); err != nil {
+		errs = append(errs, err)
+	}
+	if c.Workers, err = getInt("WORKERS", 20); err != nil {
+		errs = append(errs, err)
+	}
+	if c.BatchSize, err = getInt("BATCH_SIZE", 100); err != nil {
+		errs = append(errs, err)
+	}
+	if c.Workers < 1 || c.BatchSize < 1 {
+		errs = append(errs, errors.New("WORKERS and BATCH_SIZE must be >= 1"))
+	}
+	if len(errs) > 0 {
+		return Config{}, errors.Join(errs...)
+	}
+	return c, nil
+}
+
+// loadDotEnv reads KEY=VALUE lines. Missing file is not an error.
+func loadDotEnv(path string) error {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		value = strings.Trim(strings.TrimSpace(value), `"'`)
+		if _, set := os.LookupEnv(key); !set {
+			if err := os.Setenv(key, value); err != nil {
+				return err
+			}
+		}
+	}
+	return sc.Err()
+}
+
+func getenv(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func getInt(key string, def int) (int, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	return n, nil
+}
+
+func getInt64(key string, def int64) (int64, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	return n, nil
+}
+
+func getDuration(key string, def time.Duration) (time.Duration, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	return d, nil
+}
