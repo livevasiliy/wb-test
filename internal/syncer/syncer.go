@@ -13,6 +13,7 @@ import (
 
 	"wbsync/internal/csvsource"
 	"wbsync/internal/history"
+	"wbsync/internal/issue"
 	"wbsync/internal/status"
 	"wbsync/internal/wbclient"
 )
@@ -141,6 +142,7 @@ func (s *Syncer) prepare(sizes []wbclient.Size) ([]wbclient.Stock, []status.Fail
 	res, err := csvsource.ReadFile(s.opt.ExchangeFile, s.opt.ExchangeMaxAge, s.now())
 	if err != nil {
 		s.log.Warn("exchange file unusable, using fallback", "file", s.opt.ExchangeFile, "reason", err.Error())
+		s.status.SetIssue(issue.FileIssue(err))
 		items := make([]wbclient.Stock, 0, len(sizes))
 		for _, sz := range sizes {
 			items = append(items, wbclient.Stock{ChrtID: sz.ChrtID, Amount: 1})
@@ -148,6 +150,7 @@ func (s *Syncer) prepare(sizes []wbclient.Size) ([]wbclient.Stock, []status.Fail
 		return items, nil, "fallback", nil
 	}
 
+	s.status.SetIssue(nil)
 	var failed []status.Failure
 	for _, p := range res.Problems {
 		failed = append(failed, status.Failure{Line: p.Line, Barcode: p.Barcode, Reason: p.Reason})

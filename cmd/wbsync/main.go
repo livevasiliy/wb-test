@@ -82,12 +82,26 @@ func main() {
 		return
 	}
 
+	trigger := make(chan struct{}, 1) // manual "run now" requests from the UI
 	webDir := cfg.WebDir
 	if _, err := os.Stat(webDir); err != nil {
 		logger.Warn("web UI not found, serving API only", "dir", webDir)
 		webDir = ""
 	}
-	srv := &http.Server{Addr: cfg.StatusAddr, Handler: api.Handler(st, hist, webDir), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Addr: cfg.StatusAddr, Handler: api.Handler(api.Deps{
+		Status:  st,
+		History: hist,
+		WebDir:  webDir,
+		Trigger: func() bool {
+			select {
+			case trigger <- struct{}{}:
+				return true
+			default:
+				return false
+			}
+		},
+		Check: client.CheckMarketplace,
+	}), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		logger.Info("status page listening", "addr", cfg.StatusAddr)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -106,6 +120,7 @@ func main() {
 		next := time.Now().Truncate(time.Minute).Add(time.Minute)
 		select {
 		case <-time.After(time.Until(next)):
+		case <-trigger:
 		case <-ctx.Done():
 			logger.Info("shutting down")
 			return

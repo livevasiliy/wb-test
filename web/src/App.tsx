@@ -1,12 +1,14 @@
 import { Fragment, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { fmtBytes, fmtTime, shortHash, sourceLabel } from '@/lib/format'
 import { usePoll } from '@/lib/api'
-import type { CurrentPass, FileVersion, Failure, Pass, RequestRecord } from '@/types'
+import type { CurrentPass, FileVersion, Failure, Issue, Pass, RequestRecord } from '@/types'
 
 interface StatusResp { current: CurrentPass }
 interface ListResp<T> { items: T[] }
@@ -182,14 +184,88 @@ function CurrentCard({ current }: { current?: CurrentPass }) {
         <Stat label="Начат" value={fmtTime(current.started)} />
         <Stat label="Завершён" value={fmtTime(current.finished)} />
         </div>
-        {current.lastError && (
-          <div>
-            <p className="text-muted-foreground">Последняя ошибка WB</p>
-            <p className="break-all font-mono text-xs text-destructive">{current.lastError}</p>
+      </CardContent>
+      {current.issue && <IssueAlert issue={current.issue} running={current.running} />}
+    </Card>
+  )
+}
+
+const ACTION_LABELS: Record<string, string> = {
+  retry_now: 'Повторить сейчас',
+  check_access: 'Проверить доступ',
+  copy_rps: 'Скопировать REQUESTS_PER_SECOND=0.5',
+}
+
+function IssueAlert({ issue, running }: { issue: Issue; running: boolean }) {
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState<string | null>(null)
+  const [checkIssue, setCheckIssue] = useState<Issue | null>(null)
+
+  const act = async (action: string) => {
+    setNote(null)
+    if (action === 'copy_rps') {
+      try {
+        await navigator.clipboard.writeText('REQUESTS_PER_SECOND=0.5')
+        setNote('Скопировано. Вставьте строку в .env и перезапустите сервис: docker compose restart.')
+      } catch {
+        setNote('Не удалось скопировать. Выставьте REQUESTS_PER_SECOND=0.5 в .env вручную.')
+      }
+      return
+    }
+    setBusy(true)
+    try {
+      if (action === 'retry_now') {
+        const res = await fetch('/api/pass/run', { method: 'POST' })
+        const body = await res.json()
+        setNote(body.message ?? (res.ok ? 'Проход запущен.' : 'Не удалось запустить проход.'))
+      } else if (action === 'check_access') {
+        const res = await fetch('/api/check-access', { method: 'POST' })
+        const body = await res.json()
+        if (body.ok) {
+          setCheckIssue(null)
+          setNote(body.message)
+        } else {
+          setCheckIssue(body.issue ?? null)
+          setNote(null)
+        }
+      }
+    } catch (e) {
+      setNote(`Нет связи с сервисом: ${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const shown = checkIssue ?? issue
+  return (
+    <Alert variant={shown.severity === 'error' ? 'destructive' : 'default'} className="mx-6 mb-6 w-auto">
+      <AlertTitle>{shown.title}</AlertTitle>
+      <AlertDescription className="space-y-3">
+        <p>{shown.message}</p>
+        {note && <p className="text-foreground">{note}</p>}
+        {shown.actions.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {shown.actions.map((a) => (
+              <Button
+                key={a}
+                size="sm"
+                variant={a === 'retry_now' ? 'default' : 'outline'}
+                disabled={busy || (a === 'retry_now' && (running || shown.code === 'banned'))}
+                onClick={() => act(a)}
+              >
+                {ACTION_LABELS[a] ?? a}
+              </Button>
+            ))}
           </div>
         )}
-      </CardContent>
-    </Card>
+        {shown.raw && (
+          <details className="text-xs">
+            <summary className="cursor-pointer text-muted-foreground">Технические детали</summary>
+            <pre className="mt-2 max-h-40 overflow-auto rounded-md bg-muted p-2 whitespace-pre-wrap break-all">{shown.raw}</pre>
+          </details>
+        )}
+      </AlertDescription>
+    </Alert>
   )
 }
 

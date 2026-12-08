@@ -4,6 +4,8 @@ package status
 import (
 	"sync"
 	"time"
+
+	"wbsync/internal/issue"
 )
 
 // Failure is a row that was not sent, with its line number and reason.
@@ -15,16 +17,17 @@ type Failure struct {
 
 // Pass is a snapshot of the current or most recent sync pass.
 type Pass struct {
-	Started   time.Time `json:"started"`
-	Finished  time.Time `json:"finished"`
-	Running   bool      `json:"running"`
-	Source    string    `json:"source"` // "file" or "fallback"
-	Attempt   int       `json:"attempt"`
-	Updated   int       `json:"updated"`
-	Total     int       `json:"total"`
-	Processed int       `json:"processed"` // positions whose batch has been answered (ok or error) in this attempt
-	Failed    []Failure `json:"failed"`
-	LastError string    `json:"lastError,omitempty"`
+	Started   time.Time    `json:"started"`
+	Finished  time.Time    `json:"finished"`
+	Running   bool         `json:"running"`
+	Source    string       `json:"source"` // "file" or "fallback"
+	Attempt   int          `json:"attempt"`
+	Updated   int          `json:"updated"`
+	Total     int          `json:"total"`
+	Processed int          `json:"processed"` // positions whose batch has been answered (ok or error) in this attempt
+	Failed    []Failure    `json:"failed"`
+	LastError string       `json:"lastError,omitempty"`
+	Issue     *issue.Issue `json:"issue,omitempty"`
 }
 
 // Store is safe for concurrent use by the sync loop and the HTTP handler.
@@ -74,7 +77,15 @@ func (s *Store) Attempt(n int, lastErr error) {
 	s.pass.Attempt = n
 	if lastErr != nil {
 		s.pass.LastError = lastErr.Error()
+		s.pass.Issue = issue.FromError(lastErr)
 	}
+}
+
+// SetIssue sets or clears (nil) the problem shown for the current pass.
+func (s *Store) SetIssue(i *issue.Issue) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pass.Issue = i
 }
 
 // Finish records the outcome of a successful pass.
@@ -87,6 +98,7 @@ func (s *Store) Finish(now time.Time, total, updated int, failed []Failure) {
 	s.pass.Updated = updated
 	s.pass.Failed = failed
 	s.pass.LastError = ""
+	s.pass.Issue = nil
 }
 
 // Snapshot returns a copy of the current pass.

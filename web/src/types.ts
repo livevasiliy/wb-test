@@ -4,6 +4,15 @@ export interface Failure {
   reason: string
 }
 
+export interface Issue {
+  severity: 'error' | 'warning'
+  code: string
+  title: string
+  message: string
+  actions: string[]
+  raw?: string
+}
+
 export interface CurrentPass {
   started: string
   finished: string
@@ -15,6 +24,7 @@ export interface CurrentPass {
   processed: number
   failed: Failure[]
   lastError?: string
+  issue?: Issue
 }
 
 export interface Pass {

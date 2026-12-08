@@ -133,6 +133,13 @@ func (c *Client) Ping(ctx context.Context) error {
 	return err
 }
 
+// CheckMarketplace makes one read-only request to the marketplace API to test
+// the token and access. It does not change anything in WB.
+func (c *Client) CheckMarketplace(ctx context.Context) error {
+	_, err := c.do(ctx, http.MethodGet, c.marketplaceURL+"/api/v3/warehouses", nil)
+	return err
+}
+
 // ListSizes returns every (chrtId, barcode) pair of every card, following the cursor.
 func (c *Client) ListSizes(ctx context.Context) ([]Size, error) {
 	const limit = 100

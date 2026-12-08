@@ -3,20 +3,60 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"wbsync/internal/history"
+	"wbsync/internal/issue"
 	"wbsync/internal/status"
 )
 
-// Handler builds the HTTP handler. webDir may be empty to serve only the API.
-func Handler(st *status.Store, hist *history.Store, webDir string) http.Handler {
+// Deps are the collaborators of the HTTP handler.
+type Deps struct {
+	Status  *status.Store
+	History *history.Store
+	// Trigger asks the sync loop to start a pass now. It returns false if one is already queued.
+	Trigger func() bool
+	// Check makes one read-only request to WB to test the token and access.
+	Check func(ctx context.Context) error
+	// WebDir is the built React app. Empty means API only.
+	WebDir string
+}
+
+// Handler builds the HTTP handler.
+func Handler(d Deps) http.Handler {
+	st, hist := d.Status, d.History
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/pass/run", func(w http.ResponseWriter, r *http.Request) {
+		if st.Snapshot().Running {
+			writeJSONStatus(w, http.StatusConflict, map[string]any{"ok": false, "message": "Проход уже идёт, дождитесь его окончания."})
+			return
+		}
+		if d.Trigger == nil || !d.Trigger() {
+			writeJSONStatus(w, http.StatusConflict, map[string]any{"ok": false, "message": "Проход уже запланирован."})
+			return
+		}
+		writeJSONStatus(w, http.StatusAccepted, map[string]any{"ok": true, "message": "Проход запущен."})
+	})
+	mux.HandleFunc("POST /api/check-access", func(w http.ResponseWriter, r *http.Request) {
+		if d.Check == nil {
+			writeJSONStatus(w, http.StatusNotImplemented, map[string]any{"ok": false, "message": "Проверка недоступна."})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		if err := d.Check(ctx); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "issue": issue.FromError(err)})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "message": "Доступ к API Wildberries есть."})
+	})
 	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"current": st.Snapshot()})
 	})
@@ -32,8 +72,8 @@ func Handler(st *status.Store, hist *history.Store, webDir string) http.Handler 
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	})
-	if webDir != "" {
-		mux.Handle("/", spa(webDir))
+	if d.WebDir != "" {
+		mux.Handle("/", spa(d.WebDir))
 	}
 	return mux
 }
@@ -65,7 +105,12 @@ func limit(r *http.Request, def int) int {
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
+	writeJSONStatus(w, http.StatusOK, v)
+}
+
+func writeJSONStatus(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(v)
 }

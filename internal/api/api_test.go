@@ -23,7 +23,7 @@ func newHandler(t *testing.T, webDir string) (http.Handler, *history.Store) {
 	t.Cleanup(func() { h.Close() })
 	st := status.NewStore()
 	st.Begin("file", time.Now())
-	return Handler(st, h, webDir), h
+	return Handler(Deps{Status: st, History: h, WebDir: webDir}), h
 }
 
 func get(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {
