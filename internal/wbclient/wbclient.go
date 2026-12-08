@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -48,6 +49,48 @@ type Client struct {
 	commonURL      string
 	http           *http.Client
 	log            *slog.Logger
+
+	gateMu   sync.Mutex
+	gateNext time.Time
+	gateGap  time.Duration
+}
+
+// Throttle limits all requests from this client to rps per second. Zero or
+// negative disables the limit. WB sandbox allows about 1 request per second
+// for marketplace methods; production allows more (see the WB docs).
+func (c *Client) Throttle(rps float64) {
+	c.gateMu.Lock()
+	defer c.gateMu.Unlock()
+	if rps <= 0 {
+		c.gateGap = 0
+		return
+	}
+	c.gateGap = time.Duration(float64(time.Second) / rps)
+}
+
+// gate blocks until the next request may be sent. Returns false if ctx ends first.
+func (c *Client) gate(ctx context.Context) bool {
+	c.gateMu.Lock()
+	if c.gateGap == 0 {
+		c.gateMu.Unlock()
+		return ctx.Err() == nil
+	}
+	now := time.Now()
+	at := c.gateNext
+	if at.Before(now) {
+		at = now
+	}
+	c.gateNext = at.Add(c.gateGap)
+	c.gateMu.Unlock()
+
+	t := time.NewTimer(time.Until(at))
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // New creates a client. logger receives one record per request/response pair.
@@ -135,6 +178,9 @@ func (c *Client) do(ctx context.Context, method, url string, body any) ([]byte, 
 			return nil, err
 		}
 		reqBody = b
+	}
+	if !c.gate(ctx) {
+		return nil, ctx.Err()
 	}
 	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(reqBody))
 	if err != nil {

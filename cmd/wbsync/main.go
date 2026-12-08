@@ -43,6 +43,7 @@ func main() {
 	defer stop()
 
 	client := wbclient.New(cfg.Token, cfg.ContentURL, cfg.MarketplaceURL, cfg.CommonURL, logger)
+	client.Throttle(cfg.RequestsPerSecond)
 	if err := client.Ping(ctx); err != nil {
 		logger.Warn("WB ping failed, continuing", "error", err.Error())
 	}

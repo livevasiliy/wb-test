@@ -23,7 +23,7 @@ type Options struct {
 	ExchangeMaxAge time.Duration
 	Workers        int
 	BatchSize      int
-	// RequestsPerSecond caps the request rate across all workers. Default 2.
+	// RequestsPerSecond is applied to the WB client (see wbclient.Throttle), not here.
 	RequestsPerSecond float64
 	// BackoffMin/BackoffMax bound the wait before retrying after a plain error.
 	// Defaults 5s and 60s.
@@ -51,9 +51,6 @@ func New(client *wbclient.Client, st *status.Store, log *slog.Logger, opt Option
 	}
 	if opt.BatchSize < 1 {
 		opt.BatchSize = 100
-	}
-	if opt.RequestsPerSecond <= 0 {
-		opt.RequestsPerSecond = 2
 	}
 	if opt.BackoffMin == 0 {
 		opt.BackoffMin = 5 * time.Second
@@ -165,7 +162,6 @@ func (s *Syncer) sendAll(ctx context.Context, items []wbclient.Stock) (int, erro
 	batches := make(chan []wbclient.Stock)
 	stop := make(chan struct{})
 	var stopOnce sync.Once
-	pace := newPacer(s.opt.RequestsPerSecond)
 
 	var (
 		mu       sync.Mutex
@@ -183,9 +179,6 @@ func (s *Syncer) sendAll(ctx context.Context, items []wbclient.Stock) (int, erro
 				case <-stop:
 					continue
 				default:
-				}
-				if !pace.wait(ctx) {
-					continue
 				}
 				err := s.client.UpdateStocks(ctx, s.opt.WarehouseID, batch)
 				mu.Lock()
@@ -252,30 +245,6 @@ func (s *Syncer) retryOrStop(ctx context.Context, attempt int, err error, wait t
 		return false
 	}
 	return ctx.Err() == nil
-}
-
-// pacer spaces requests evenly across all workers.
-type pacer struct {
-	mu       sync.Mutex
-	next     time.Time
-	interval time.Duration
-}
-
-func newPacer(rps float64) *pacer {
-	return &pacer{interval: time.Duration(float64(time.Second) / rps)}
-}
-
-// wait blocks until this caller may send, or ctx is cancelled (returns false).
-func (p *pacer) wait(ctx context.Context) bool {
-	p.mu.Lock()
-	now := time.Now()
-	at := p.next
-	if at.Before(now) {
-		at = now
-	}
-	p.next = at.Add(p.interval)
-	p.mu.Unlock()
-	return sleepUntil(ctx, at)
 }
 
 func isRateLimited(err error) bool {

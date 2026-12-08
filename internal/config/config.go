@@ -63,7 +63,7 @@ func Load(envFile string) (Config, error) {
 	if c.BatchSize, err = getInt("BATCH_SIZE", 100); err != nil {
 		errs = append(errs, err)
 	}
-	if c.RequestsPerSecond, err = getFloat("REQUESTS_PER_SECOND", 2); err != nil {
+	if c.RequestsPerSecond, err = getFloat("REQUESTS_PER_SECOND", 1); err != nil {
 		errs = append(errs, err)
 	}
 	if c.Workers < 1 || c.BatchSize < 1 || c.RequestsPerSecond <= 0 {
