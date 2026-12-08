@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"wbsync/internal/history"
 	"wbsync/internal/status"
 	"wbsync/internal/wbclient"
 )
@@ -285,6 +286,50 @@ func TestProgressCountsEveryPosition(t *testing.T) {
 	p := st.Snapshot()
 	if p.Total != 5 || p.Processed != 5 || p.Updated != 5 {
 		t.Fatalf("progress = total %d processed %d updated %d, want 5/5/5", p.Total, p.Processed, p.Updated)
+	}
+}
+
+func TestUnchangedFileIsNotSentAgain(t *testing.T) {
+	fw := newWB(map[string]int64{"1": 101, "2": 102})
+	path := writeCSV(t, "баркод;остаток\n1;5\n2;7\n", 0)
+	hist, err := history.Open(filepath.Join(t.TempDir(), "history.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hist.Close()
+	sy, st := newFixture(t, fw, Options{WarehouseID: 42, ExchangeFile: path, ExchangeMaxAge: time.Hour, History: hist})
+
+	if err := sy.RunPass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	sent := atomic.LoadInt32(&fw.puts)
+	if sent == 0 {
+		t.Fatal("first pass must send the file")
+	}
+
+	// Same content: no WB calls at all, the pass is reported as skipped.
+	if err := sy.RunPass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&fw.puts); got != sent {
+		t.Fatalf("PUT count = %d after unchanged file, want %d", got, sent)
+	}
+	if p := st.Snapshot(); !p.Skipped || p.Running {
+		t.Fatalf("pass = %+v, want skipped and finished", p)
+	}
+
+	// Changed content: the file is sent again.
+	if err := os.WriteFile(path, []byte("баркод;остаток\n1;9\n2;7\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := sy.RunPass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&fw.puts); got <= sent {
+		t.Fatalf("changed file was not sent: PUT count %d", got)
+	}
+	if p := st.Snapshot(); p.Skipped {
+		t.Fatalf("changed file must not be skipped: %+v", p)
 	}
 }
 

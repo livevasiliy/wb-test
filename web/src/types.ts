@@ -24,6 +24,7 @@ export interface CurrentPass {
   processed: number
   failed: Failure[]
   lastError?: string
+  skipped: boolean
   issue?: Issue
 }
 
@@ -37,6 +38,7 @@ export interface Pass {
   updated: number
   fileHash?: string
   failed: Failure[]
+  lastError?: string
 }
 
 export interface FileVersion {

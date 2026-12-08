@@ -15,9 +15,9 @@ interface ListResp<T> { items: T[] }
 
 export default function App() {
   const status = usePoll<StatusResp>('/api/status', 1000)
-  const passes = usePoll<ListResp<Pass>>('/api/passes?limit=50')
-  const requests = usePoll<ListResp<RequestRecord>>('/api/requests?limit=200')
-  const files = usePoll<ListResp<FileVersion>>('/api/files?limit=50')
+  const passes = usePoll<ListResp<Pass>>('/api/passes?limit=50', 2000)
+  const requests = usePoll<ListResp<RequestRecord>>('/api/requests?limit=200', 2000)
+  const files = usePoll<ListResp<FileVersion>>('/api/files?limit=50', 2000)
 
   const current = status.data?.current
   const failedRows = (passes.data?.items ?? []).flatMap((p) =>
@@ -62,6 +62,7 @@ export default function App() {
                     <TableHead className="text-right">Не прошло</TableHead>
                     <TableHead>Файл (sha256)</TableHead>
                     <TableHead className="text-right">Попыток</TableHead>
+                    <TableHead>Результат</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -77,9 +78,18 @@ export default function App() {
                       </TableCell>
                       <TableCell className="font-mono text-xs">{shortHash(p.fileHash)}</TableCell>
                       <TableCell className="text-right">{p.attempts}</TableCell>
+                      <TableCell className="max-w-[360px]">
+                        {p.lastError ? (
+                          <Badge variant="destructive" title={p.lastError} className="max-w-full truncate">
+                            ошибка: {p.lastError}
+                          </Badge>
+                        ) : (
+                          <Badge variant="secondary">успешно</Badge>
+                        )}
+                      </TableCell>
                     </TableRow>
                   ))}
-                  {!passes.data?.items?.length && <EmptyRow cols={8} text="Проходов пока нет" />}
+                  {!passes.data?.items?.length && <EmptyRow cols={9} text="Проходов пока нет" />}
                 </TableBody>
               </Table>
             </CardContent>
@@ -165,17 +175,26 @@ function CurrentCard({ current }: { current?: CurrentPass }) {
       <CardHeader className="flex-row items-center justify-between space-y-0">
         <CardTitle>Текущий проход</CardTitle>
         <Badge variant={current.running ? 'default' : 'secondary'}>
-          {current.running ? `идёт, попытка ${current.attempt}` : 'завершён'}
+          {current.running
+            ? `идёт, попытка ${current.attempt}`
+            : current.skipped
+              ? 'пропущен'
+              : 'завершён'}
         </Badge>
       </CardHeader>
       <CardContent className="space-y-4 text-sm">
-        <Progress
-          value={progressPercent(current)}
-          aria-label="Прогресс прохода"
-        />
-        <p className="text-muted-foreground" data-testid="progress-text">
-          Обработано {current.processed} из {current.total} ({progressPercent(current)}%)
-        </p>
+        {current.skipped ? (
+          <p className="text-muted-foreground">
+            Файл не изменился с последнего успешного прохода, запросы к WB не отправлялись. Позиций в файле: {current.total}.
+          </p>
+        ) : (
+          <>
+            <Progress value={progressPercent(current)} aria-label="Прогресс прохода" />
+            <p className="text-muted-foreground" data-testid="progress-text">
+              Обработано {current.processed} из {current.total} ({progressPercent(current)}%)
+            </p>
+          </>
+        )}
         <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
         <Stat label="Источник" value={sourceLabel(current.source)} />
         <Stat label="Позиций" value={String(current.total)} />

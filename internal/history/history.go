@@ -174,6 +174,16 @@ func (s *Store) ObserveFile(v FileVersion, now time.Time) {
 	s.append(line{Kind: "file", File: &v})
 }
 
+// LastPass returns the most recent pass record, if any.
+func (s *Store) LastPass() (Pass, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.passes) == 0 {
+		return Pass{}, false
+	}
+	return s.passes[len(s.passes)-1], true
+}
+
 // Requests returns up to limit newest requests, newest first.
 func (s *Store) Requests(limit int) []Request {
 	s.mu.Lock()

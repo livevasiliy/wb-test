@@ -76,10 +76,22 @@ func New(client *wbclient.Client, st *status.Store, log *slog.Logger, opt Option
 
 // RunPass performs one full pass and retries it until every batch succeeds
 // or ctx is cancelled. It returns ctx.Err() only on cancellation.
+//
+// The file is read and its version recorded before any WB call. If the file is
+// unchanged since the last successful file pass, nothing is sent.
 func (s *Syncer) RunPass(ctx context.Context) error {
-	s.status.Begin("file", s.now())
-	s.log.Info("pass started")
 	started := s.now()
+	s.status.Begin("file", started)
+	s.log.Info("pass started")
+
+	if res, err := csvsource.ReadFile(s.opt.ExchangeFile, s.opt.ExchangeMaxAge, s.now()); err == nil {
+		s.observeFile(&res)
+		if s.unchangedSinceLastPass(res.Hash) {
+			s.status.Skip(s.now(), len(res.Items))
+			s.log.Info("pass skipped: file unchanged since the last pass", "hash", res.Hash)
+			return nil
+		}
+	}
 
 	var sizes []wbclient.Size // fetched once per pass, reused across attempts
 	backoff := s.opt.BackoffMin
@@ -90,8 +102,10 @@ func (s *Syncer) RunPass(ctx context.Context) error {
 		if sizes == nil {
 			fetched, err := s.client.ListSizes(ctx)
 			if err != nil {
+				wrapped := fmt.Errorf("list WB sizes: %w", err)
+				s.failAttempt(started, attempt, "—", "", wrapped)
 				wait := nextWait(err, &backoff, &rateWait, s.opt)
-				if !s.retryOrStop(ctx, attempt, fmt.Errorf("list WB sizes: %w", err), wait) {
+				if !s.retryOrStop(ctx, attempt, wrapped, wait) {
 					return ctx.Err()
 				}
 				continue
@@ -105,7 +119,6 @@ func (s *Syncer) RunPass(ctx context.Context) error {
 		hash := ""
 		if res != nil {
 			hash = res.Hash
-			s.observeFile(res)
 		}
 
 		updated, sendErr := s.sendAll(ctx, items)
@@ -113,6 +126,7 @@ func (s *Syncer) RunPass(ctx context.Context) error {
 			return ctx.Err()
 		}
 		if sendErr != nil {
+			s.failAttempt(started, attempt, source, hash, sendErr)
 			wait := nextWait(sendErr, &backoff, &rateWait, s.opt)
 			if !s.retryOrStop(ctx, attempt, sendErr, wait) {
 				return ctx.Err()
@@ -121,11 +135,37 @@ func (s *Syncer) RunPass(ctx context.Context) error {
 		}
 
 		s.status.Finish(s.now(), len(items), updated, problems)
-		s.recordPass(started, attempt, source, hash, len(items), updated, problems)
+		s.recordPass(started, attempt, source, hash, len(items), updated, problems, "")
 		s.log.Info("pass finished", "source", source, "attempts", attempt,
 			"total", len(items), "updated", updated, "failed", len(problems))
 		return nil
 	}
+}
+
+// unchangedSinceLastPass reports whether the last recorded pass was a successful
+// pass over this exact file content. Fallback passes never count.
+func (s *Syncer) unchangedSinceLastPass(hash string) bool {
+	if s.opt.History == nil || hash == "" {
+		return false
+	}
+	last, ok := s.opt.History.LastPass()
+	return ok && last.LastError == "" && last.Source == "file" && last.FileHash == hash
+}
+
+// failAttempt records a failed attempt in the history so the UI shows it.
+func (s *Syncer) failAttempt(started time.Time, attempt int, source, hash string, err error) {
+	if s.opt.History == nil {
+		return
+	}
+	s.opt.History.AddPass(history.Pass{
+		Started:   started,
+		Finished:  s.now(),
+		Source:    source,
+		Attempts:  attempt,
+		FileHash:  hash,
+		Failed:    []history.Failure{},
+		LastError: err.Error(),
+	})
 }
 
 // prepare builds the stock list for one attempt. It reads the exchange file;
@@ -182,7 +222,7 @@ func (s *Syncer) observeFile(res *csvsource.Result) {
 }
 
 // recordPass stores a finished pass with its unsent rows and their reasons.
-func (s *Syncer) recordPass(started time.Time, attempts int, source, hash string, total, updated int, failed []status.Failure) {
+func (s *Syncer) recordPass(started time.Time, attempts int, source, hash string, total, updated int, failed []status.Failure, lastErr string) {
 	if s.opt.History == nil {
 		return
 	}
@@ -191,14 +231,15 @@ func (s *Syncer) recordPass(started time.Time, attempts int, source, hash string
 		rows = append(rows, history.Failure{Line: f.Line, Barcode: f.Barcode, Reason: f.Reason})
 	}
 	s.opt.History.AddPass(history.Pass{
-		Started:  started,
-		Finished: s.now(),
-		Source:   source,
-		Attempts: attempts,
-		Total:    total,
-		Updated:  updated,
-		FileHash: hash,
-		Failed:   rows,
+		Started:   started,
+		Finished:  s.now(),
+		Source:    source,
+		Attempts:  attempts,
+		Total:     total,
+		Updated:   updated,
+		FileHash:  hash,
+		Failed:    rows,
+		LastError: lastErr,
 	})
 }
 

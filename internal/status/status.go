@@ -20,7 +20,8 @@ type Pass struct {
 	Started   time.Time    `json:"started"`
 	Finished  time.Time    `json:"finished"`
 	Running   bool         `json:"running"`
-	Source    string       `json:"source"` // "file" or "fallback"
+	Skipped   bool         `json:"skipped"` // file unchanged since the last successful pass: nothing sent
+	Source    string       `json:"source"`  // "file" or "fallback"
 	Attempt   int          `json:"attempt"`
 	Updated   int          `json:"updated"`
 	Total     int          `json:"total"`
@@ -79,6 +80,22 @@ func (s *Store) Attempt(n int, lastErr error) {
 		s.pass.LastError = lastErr.Error()
 		s.pass.Issue = issue.FromError(lastErr)
 	}
+}
+
+// Skip records a pass that was not needed because the file did not change.
+func (s *Store) Skip(now time.Time, total int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pass.Finished = now
+	s.pass.Running = false
+	s.pass.Skipped = true
+	s.pass.Source = "file"
+	s.pass.Total = total
+	s.pass.Processed = 0
+	s.pass.Updated = 0
+	s.pass.Failed = []Failure{}
+	s.pass.Issue = nil
+	s.pass.LastError = ""
 }
 
 // SetIssue sets or clears (nil) the problem shown for the current pass.
