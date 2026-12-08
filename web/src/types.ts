@@ -12,6 +12,7 @@ export interface CurrentPass {
   attempt: number
   updated: number
   total: number
+  processed: number
   failed: Failure[]
   lastError?: string
 }

@@ -22,6 +22,7 @@ type Pass struct {
 	Attempt   int       `json:"attempt"`
 	Updated   int       `json:"updated"`
 	Total     int       `json:"total"`
+	Processed int       `json:"processed"` // positions whose batch has been answered (ok or error) in this attempt
 	Failed    []Failure `json:"failed"`
 	LastError string    `json:"lastError,omitempty"`
 }
@@ -47,6 +48,23 @@ func (s *Store) SetSource(source string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pass.Source = source
+}
+
+// StartAttempt resets progress for a new attempt over total positions.
+func (s *Store) StartAttempt(total int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pass.Total = total
+	s.pass.Processed = 0
+	s.pass.Updated = 0
+}
+
+// AddProgress records n more positions as processed; ok are accepted by WB.
+func (s *Store) AddProgress(n, ok int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pass.Processed += n
+	s.pass.Updated += ok
 }
 
 // Attempt records the attempt number and the error that caused the retry.

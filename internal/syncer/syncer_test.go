@@ -273,6 +273,21 @@ func TestPassStopsOnRateLimitAndWaits(t *testing.T) {
 	}
 }
 
+func TestProgressCountsEveryPosition(t *testing.T) {
+	fw := newWB(map[string]int64{"1": 101, "2": 102, "3": 103, "4": 104, "5": 105})
+	fw.failFirst = 1 // first batch fails once: progress must still reach the total
+	path := writeCSV(t, "баркод;остаток\n1;1\n2;2\n3;3\n4;4\n5;5\n", 0)
+	sy, st := newFixture(t, fw, Options{WarehouseID: 42, ExchangeFile: path, ExchangeMaxAge: time.Hour, Workers: 1, BatchSize: 2})
+
+	if err := sy.RunPass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p := st.Snapshot()
+	if p.Total != 5 || p.Processed != 5 || p.Updated != 5 {
+		t.Fatalf("progress = total %d processed %d updated %d, want 5/5/5", p.Total, p.Processed, p.Updated)
+	}
+}
+
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

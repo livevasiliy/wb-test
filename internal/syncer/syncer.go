@@ -100,6 +100,7 @@ func (s *Syncer) RunPass(ctx context.Context) error {
 
 		items, problems, source, res := s.prepare(sizes)
 		s.status.SetSource(source)
+		s.status.StartAttempt(len(items))
 		hash := ""
 		if res != nil {
 			hash = res.Hash
@@ -226,6 +227,11 @@ func (s *Syncer) sendAll(ctx context.Context, items []wbclient.Stock) (int, erro
 				default:
 				}
 				err := s.client.UpdateStocks(ctx, s.opt.WarehouseID, batch)
+				if err == nil {
+					s.status.AddProgress(len(batch), len(batch))
+				} else {
+					s.status.AddProgress(len(batch), 0)
+				}
 				mu.Lock()
 				switch {
 				case err == nil:

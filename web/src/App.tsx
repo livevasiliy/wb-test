@@ -1,6 +1,7 @@
 import { Fragment, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Progress } from '@/components/ui/progress'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { fmtBytes, fmtTime, shortHash, sourceLabel } from '@/lib/format'
@@ -11,7 +12,7 @@ interface StatusResp { current: CurrentPass }
 interface ListResp<T> { items: T[] }
 
 export default function App() {
-  const status = usePoll<StatusResp>('/api/status')
+  const status = usePoll<StatusResp>('/api/status', 1000)
   const passes = usePoll<ListResp<Pass>>('/api/passes?limit=50')
   const requests = usePoll<ListResp<RequestRecord>>('/api/requests?limit=200')
   const files = usePoll<ListResp<FileVersion>>('/api/files?limit=50')
@@ -165,15 +166,24 @@ function CurrentCard({ current }: { current?: CurrentPass }) {
           {current.running ? `идёт, попытка ${current.attempt}` : 'завершён'}
         </Badge>
       </CardHeader>
-      <CardContent className="grid grid-cols-2 gap-4 text-sm md:grid-cols-4">
+      <CardContent className="space-y-4 text-sm">
+        <Progress
+          value={progressPercent(current)}
+          aria-label="Прогресс прохода"
+        />
+        <p className="text-muted-foreground" data-testid="progress-text">
+          Обработано {current.processed} из {current.total} ({progressPercent(current)}%)
+        </p>
+        <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
         <Stat label="Источник" value={sourceLabel(current.source)} />
         <Stat label="Позиций" value={String(current.total)} />
         <Stat label="Обновлено" value={String(current.updated)} />
         <Stat label="Не прошло" value={String(current.failed.length)} />
         <Stat label="Начат" value={fmtTime(current.started)} />
         <Stat label="Завершён" value={fmtTime(current.finished)} />
+        </div>
         {current.lastError && (
-          <div className="col-span-2 md:col-span-4">
+          <div>
             <p className="text-muted-foreground">Последняя ошибка WB</p>
             <p className="break-all font-mono text-xs text-destructive">{current.lastError}</p>
           </div>
@@ -181,6 +191,11 @@ function CurrentCard({ current }: { current?: CurrentPass }) {
       </CardContent>
     </Card>
   )
+}
+
+function progressPercent(p: CurrentPass): number {
+  if (!p.total) return p.running ? 0 : 100
+  return Math.min(100, Math.round((p.processed / p.total) * 100))
 }
 
 function Stat({ label, value }: { label: string; value: string }) {
