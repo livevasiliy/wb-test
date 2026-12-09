@@ -2,6 +2,8 @@
 //
 //	wbsync          run forever: one pass per minute, status page on STATUS_ADDR
 //	wbsync -once    run a single pass and exit (used for the "Проверка" step)
+//	wbsync -marking           show which new tasks get which marking code (no writes)
+//	wbsync -marking -marking-apply   create/use a supply, add tasks, attach codes
 package main
 
 import (
@@ -20,6 +22,7 @@ import (
 	"wbsync/internal/api"
 	"wbsync/internal/config"
 	"wbsync/internal/history"
+	"wbsync/internal/marking"
 	"wbsync/internal/status"
 	"wbsync/internal/syncer"
 	"wbsync/internal/wbclient"
@@ -27,6 +30,11 @@ import (
 
 func main() {
 	once := flag.Bool("once", false, "run one pass and exit")
+	markingMode := flag.Bool("marking", false, "attach Честный знак codes to new tasks and exit")
+	markingApply := flag.Bool("marking-apply", false, "with -marking: really add tasks to a supply and attach codes")
+	markingCodes := flag.String("marking-codes", "./exchange/коды_маркировки.txt", "file with marking codes, one per line")
+	markingSupply := flag.String("marking-supply", "", "existing supply ID to add tasks to (default: create a new supply)")
+	markingName := flag.String("marking-name", "Маркированные задания", "name of the supply created by -marking")
 	envFile := flag.String("env", ".env", "path to .env file (optional)")
 	flag.Parse()
 
@@ -48,6 +56,19 @@ func main() {
 	client.Throttle(cfg.RequestsPerSecond)
 	if err := client.Ping(ctx); err != nil {
 		logger.Warn("WB ping failed, continuing", "error", err.Error())
+	}
+
+	if *markingMode {
+		err := runMarking(ctx, client, *markingCodes, marking.Options{
+			SupplyName: *markingName,
+			SupplyID:   *markingSupply,
+			Apply:      *markingApply,
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "marking:", err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	hist, err := history.Open(cfg.HistoryFile)
