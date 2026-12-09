@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - Test all: `go test -race ./...`
 - Single test: `go test -race -run TestPassRetriesWholeFileOnWBError ./internal/syncer`
 - Vet / format: `go vet ./...`, `gofmt -l .`
-- One pass against WB (writes stock, needs `WB_TOKEN` and `WB_WAREHOUSE_ID`): `./bin/wbsync -once`
+- One pass against WB (writes stock, needs `WB_TOKEN` and `WB_WAREHOUSES`): `./bin/wbsync -once`
 - Run forever: `./bin/wbsync`. Status page: `http://127.0.0.1:8080/`. Log: `logs/wbsync.log`.
 
 Go 1.22+ is required (the module uses range-over-int and `min`). No external dependencies.

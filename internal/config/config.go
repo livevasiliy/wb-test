@@ -17,7 +17,8 @@ type Config struct {
 	ContentURL     string
 	MarketplaceURL string
 	CommonURL      string
-	WarehouseID    int64
+	// Warehouses maps the warehouse name in the exchange file to the WB FBS warehouse ID.
+	Warehouses     map[string]int64
 	ExchangeFile   string
 	ExchangeMaxAge time.Duration
 	Workers        int
@@ -53,10 +54,8 @@ func Load(envFile string) (Config, error) {
 	}
 
 	var err error
-	if c.WarehouseID, err = getInt64("WB_WAREHOUSE_ID", 0); err != nil {
+	if c.Warehouses, err = parseWarehouses(os.Getenv("WB_WAREHOUSES")); err != nil {
 		errs = append(errs, err)
-	} else if c.WarehouseID == 0 {
-		errs = append(errs, errors.New("WB_WAREHOUSE_ID is required"))
 	}
 	if c.ExchangeMaxAge, err = getDuration("EXCHANGE_MAX_AGE", time.Hour); err != nil {
 		errs = append(errs, err)
@@ -119,6 +118,31 @@ func loadDotEnv(path string) error {
 	return sc.Err()
 }
 
+// parseWarehouses reads `имя=ID,имя=ID`, for example `Основной=865270,Люберцы=644556`.
+// Names must be unique and non-empty; IDs must be positive integers.
+func parseWarehouses(s string) (map[string]int64, error) {
+	if strings.TrimSpace(s) == "" {
+		return nil, errors.New("WB_WAREHOUSES is required, for example Основной=865270,Люберцы=644556")
+	}
+	out := make(map[string]int64)
+	for _, pair := range strings.Split(s, ",") {
+		name, id, ok := strings.Cut(pair, "=")
+		name = strings.TrimSpace(name)
+		if !ok || name == "" {
+			return nil, fmt.Errorf("WB_WAREHOUSES: %q must look like имя=ID", strings.TrimSpace(pair))
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(id), 10, 64)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("WB_WAREHOUSES: ID for %q must be a positive integer", name)
+		}
+		if _, dup := out[name]; dup {
+			return nil, fmt.Errorf("WB_WAREHOUSES: warehouse %q listed twice", name)
+		}
+		out[name] = n
+	}
+	return out, nil
+}
+
 func getenv(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
@@ -132,18 +156,6 @@ func getInt(key string, def int) (int, error) {
 		return def, nil
 	}
 	n, err := strconv.Atoi(v)
-	if err != nil {
-		return 0, fmt.Errorf("%s: %w", key, err)
-	}
-	return n, nil
-}
-
-func getInt64(key string, def int64) (int64, error) {
-	v := os.Getenv(key)
-	if v == "" {
-		return def, nil
-	}
-	n, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w", key, err)
 	}

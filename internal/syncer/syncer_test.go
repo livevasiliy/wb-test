@@ -167,8 +167,8 @@ func newWB(chrt map[string]int64) *fakeWB {
 
 func TestPassSendsFileAndReportsProblems(t *testing.T) {
 	fw := newWB(map[string]int64{"1": 101, "2": 102, "3": 103, "4": 104})
-	path := writeCSV(t, "баркод;остаток\n1;5\n2;7\n3;н/д\n4;2,9\n99;4\n", 0)
-	sy, st := newFixture(t, fw, Options{WarehouseID: 42, ExchangeFile: path, ExchangeMaxAge: time.Hour})
+	path := writeCSV(t, "баркод;склад;остаток\n1;Основной;5\n2;Основной;7\n3;Основной;н/д\n4;Основной;2,9\n99;Основной;4\n", 0)
+	sy, st := newFixture(t, fw, Options{Warehouses: map[string]int64{"Основной": 42}, ExchangeFile: path, ExchangeMaxAge: time.Hour})
 
 	if err := sy.RunPass(context.Background()); err != nil {
 		t.Fatal(err)
@@ -203,8 +203,8 @@ func TestPassSendsFileAndReportsProblems(t *testing.T) {
 func TestPassRetriesWholeFileOnWBError(t *testing.T) {
 	fw := newWB(map[string]int64{"1": 101, "2": 102, "3": 103})
 	fw.failFirst = 2
-	path := writeCSV(t, "баркод;остаток\n1;5\n2;7\n3;1\n", 0)
-	sy, st := newFixture(t, fw, Options{WarehouseID: 42, ExchangeFile: path, ExchangeMaxAge: time.Hour, BatchSize: 3})
+	path := writeCSV(t, "баркод;склад;остаток\n1;Основной;5\n2;Основной;7\n3;Основной;1\n", 0)
+	sy, st := newFixture(t, fw, Options{Warehouses: map[string]int64{"Основной": 42}, ExchangeFile: path, ExchangeMaxAge: time.Hour, BatchSize: 3})
 
 	if err := sy.RunPass(context.Background()); err != nil {
 		t.Fatal(err)
@@ -222,8 +222,8 @@ func TestPassRetriesWholeFileOnWBError(t *testing.T) {
 
 func TestPassFallsBackWhenFileStale(t *testing.T) {
 	fw := newWB(map[string]int64{"9": 109, "8": 108})
-	path := writeCSV(t, "баркод;остаток\n1;5\n", 2*time.Hour)
-	sy, st := newFixture(t, fw, Options{WarehouseID: 42, ExchangeFile: path, ExchangeMaxAge: time.Hour})
+	path := writeCSV(t, "баркод;склад;остаток\n1;Основной;5\n", 2*time.Hour)
+	sy, st := newFixture(t, fw, Options{Warehouses: map[string]int64{"Основной": 42}, ExchangeFile: path, ExchangeMaxAge: time.Hour})
 
 	if err := sy.RunPass(context.Background()); err != nil {
 		t.Fatal(err)
@@ -239,8 +239,8 @@ func TestPassFallsBackWhenFileStale(t *testing.T) {
 func TestPassCancelStopsRetries(t *testing.T) {
 	fw := newWB(map[string]int64{"1": 101})
 	fw.failFirst = 1 << 30
-	path := writeCSV(t, "баркод;остаток\n1;5\n", 0)
-	sy, _ := newFixture(t, fw, Options{WarehouseID: 42, ExchangeFile: path, ExchangeMaxAge: time.Hour,
+	path := writeCSV(t, "баркод;склад;остаток\n1;Основной;5\n", 0)
+	sy, _ := newFixture(t, fw, Options{Warehouses: map[string]int64{"Основной": 42}, ExchangeFile: path, ExchangeMaxAge: time.Hour,
 		BackoffMin: 10 * time.Millisecond, BackoffMax: 10 * time.Millisecond})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -279,10 +279,10 @@ func TestClientLogsMaskToken(t *testing.T) {
 func TestPassStopsOnRateLimitAndWaits(t *testing.T) {
 	fw := newWB(map[string]int64{"1": 101, "2": 102, "3": 103})
 	fw.rateFirst = 1
-	path := writeCSV(t, "баркод;остаток\n1;5\n2;7\n3;1\n", 0)
+	path := writeCSV(t, "баркод;склад;остаток\n1;Основной;5\n2;Основной;7\n3;Основной;1\n", 0)
 	// One worker and batch size 1: after the first 429 no other batch may be sent
 	// in that attempt, so the total is 1 (rejected) + 3 (second attempt).
-	sy, st := newFixture(t, fw, Options{WarehouseID: 42, ExchangeFile: path, ExchangeMaxAge: time.Hour,
+	sy, st := newFixture(t, fw, Options{Warehouses: map[string]int64{"Основной": 42}, ExchangeFile: path, ExchangeMaxAge: time.Hour,
 		Workers: 1, BatchSize: 1, RequestsPerSecond: 1000,
 		RateLimitWait: time.Millisecond, RateLimitMax: 2 * time.Millisecond})
 
@@ -303,8 +303,8 @@ func TestPassStopsOnRateLimitAndWaits(t *testing.T) {
 func TestProgressCountsEveryPosition(t *testing.T) {
 	fw := newWB(map[string]int64{"1": 101, "2": 102, "3": 103, "4": 104, "5": 105})
 	fw.failFirst = 1 // first batch fails once: progress must still reach the total
-	path := writeCSV(t, "баркод;остаток\n1;1\n2;2\n3;3\n4;4\n5;5\n", 0)
-	sy, st := newFixture(t, fw, Options{WarehouseID: 42, ExchangeFile: path, ExchangeMaxAge: time.Hour, Workers: 1, BatchSize: 2})
+	path := writeCSV(t, "баркод;склад;остаток\n1;Основной;1\n2;Основной;2\n3;Основной;3\n4;Основной;4\n5;Основной;5\n", 0)
+	sy, st := newFixture(t, fw, Options{Warehouses: map[string]int64{"Основной": 42}, ExchangeFile: path, ExchangeMaxAge: time.Hour, Workers: 1, BatchSize: 2})
 
 	if err := sy.RunPass(context.Background()); err != nil {
 		t.Fatal(err)
@@ -317,13 +317,13 @@ func TestProgressCountsEveryPosition(t *testing.T) {
 
 func TestUnchangedFileIsNotSentAgain(t *testing.T) {
 	fw := newWB(map[string]int64{"1": 101, "2": 102})
-	path := writeCSV(t, "баркод;остаток\n1;5\n2;7\n", 0)
+	path := writeCSV(t, "баркод;склад;остаток\n1;Основной;5\n2;Основной;7\n", 0)
 	hist, err := history.Open(filepath.Join(t.TempDir(), "history.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer hist.Close()
-	sy, st := newFixture(t, fw, Options{WarehouseID: 42, ExchangeFile: path, ExchangeMaxAge: time.Hour, History: hist})
+	sy, st := newFixture(t, fw, Options{Warehouses: map[string]int64{"Основной": 42}, ExchangeFile: path, ExchangeMaxAge: time.Hour, History: hist})
 
 	if err := sy.RunPass(context.Background()); err != nil {
 		t.Fatal(err)
@@ -345,7 +345,7 @@ func TestUnchangedFileIsNotSentAgain(t *testing.T) {
 	}
 
 	// Changed content: the file is sent again.
-	if err := os.WriteFile(path, []byte("баркод;остаток\n1;9\n2;7\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte("баркод;склад;остаток\n1;Основной;9\n2;Основной;7\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := sy.RunPass(context.Background()); err != nil {
@@ -367,13 +367,13 @@ func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 // content must not send the fallback again.
 func TestStaleFileFallbackIsNotSentAgain(t *testing.T) {
 	fw := newWB(map[string]int64{"1": 101, "2": 102})
-	path := writeCSV(t, "баркод;остаток\n1;5\n2;7\n", 2*time.Hour)
+	path := writeCSV(t, "баркод;склад;остаток\n1;Основной;5\n2;Основной;7\n", 2*time.Hour)
 	hist, err := history.Open(filepath.Join(t.TempDir(), "history.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer hist.Close()
-	sy, st := newFixture(t, fw, Options{WarehouseID: 42, ExchangeFile: path, ExchangeMaxAge: time.Hour, History: hist})
+	sy, st := newFixture(t, fw, Options{Warehouses: map[string]int64{"Основной": 42}, ExchangeFile: path, ExchangeMaxAge: time.Hour, History: hist})
 
 	if err := sy.RunPass(context.Background()); err != nil {
 		t.Fatal(err)

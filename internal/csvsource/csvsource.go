@@ -1,4 +1,4 @@
-// Package csvsource reads the warehouse stock export (`баркод;остаток`) and applies
+// Package csvsource reads the warehouse stock export (`баркод;склад;остаток`) and applies
 // the validation rules from the design spec.
 package csvsource
 
@@ -19,9 +19,10 @@ import (
 
 // Item is one validated stock position ready to send to WB.
 type Item struct {
-	Line    int
-	Barcode string
-	Amount  int
+	Line      int
+	Barcode   string
+	Warehouse string
+	Amount    int
 }
 
 // Problem describes a line that could not be sent, with its reason.
@@ -31,8 +32,8 @@ type Problem struct {
 	Reason  string
 }
 
-// Result is a parsed file: sendable items (duplicates collapsed, last value wins)
-// and the problems found along the way.
+// Result is a parsed file: sendable items (duplicates per warehouse collapsed, last
+// value wins) and the problems found along the way.
 type Result struct {
 	Items    []Item
 	Problems []Problem
@@ -72,13 +73,13 @@ func ReadFile(path string, maxAge time.Duration, now time.Time) (Result, error) 
 }
 
 // Parse reads the CSV from r. The first line is a header and is skipped.
-// Lines use ';' as separator, may have CRLF endings, and may have trailing blanks.
+// Each line is `баркод;склад;остаток`. Lines may have CRLF endings and trailing blanks.
 func Parse(r io.Reader) (Result, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 
 	var res Result
-	index := make(map[string]int) // barcode -> position in res.Items
+	index := make(map[string]int) // barcode+warehouse -> position in res.Items
 	lineNo := 0
 	for sc.Scan() {
 		lineNo++
@@ -89,27 +90,33 @@ func Parse(r io.Reader) (Result, error) {
 		if line == "" {
 			continue
 		}
-		barcode, raw, ok := strings.Cut(line, ";")
-		barcode = strings.TrimSpace(barcode)
-		if !ok {
-			res.Problems = append(res.Problems, Problem{Line: lineNo, Barcode: barcode, Reason: "нет разделителя ';'"})
+		fields := strings.Split(line, ";")
+		if len(fields) != 3 {
+			res.Problems = append(res.Problems, Problem{Line: lineNo, Reason: "ожидается 3 колонки: баркод;склад;остаток"})
 			continue
 		}
+		barcode := strings.TrimSpace(fields[0])
+		warehouse := strings.TrimSpace(fields[1])
 		if barcode == "" {
 			res.Problems = append(res.Problems, Problem{Line: lineNo, Reason: "пустой баркод"})
 			continue
 		}
-		amount, err := parseAmount(strings.TrimSpace(raw))
+		if warehouse == "" {
+			res.Problems = append(res.Problems, Problem{Line: lineNo, Barcode: barcode, Reason: "пустой склад"})
+			continue
+		}
+		amount, err := parseAmount(strings.TrimSpace(fields[2]))
 		if err != nil {
 			res.Problems = append(res.Problems, Problem{Line: lineNo, Barcode: barcode, Reason: err.Error()})
 			continue
 		}
-		if pos, dup := index[barcode]; dup {
+		key := warehouse + "\x00" + barcode
+		if pos, dup := index[key]; dup {
 			res.Items[pos].Amount = amount // last value wins
 			continue
 		}
-		index[barcode] = len(res.Items)
-		res.Items = append(res.Items, Item{Line: lineNo, Barcode: barcode, Amount: amount})
+		index[key] = len(res.Items)
+		res.Items = append(res.Items, Item{Line: lineNo, Barcode: barcode, Warehouse: warehouse, Amount: amount})
 	}
 	if err := sc.Err(); err != nil {
 		return Result{}, err

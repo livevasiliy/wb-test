@@ -10,17 +10,19 @@ import (
 )
 
 func TestParseRules(t *testing.T) {
-	in := "баркод;остаток\r\n" +
-		"2011014104507;250\r\n" +
-		"2098910072666;12,5\r\n" + // decimal comma, rounded down
-		"2042656865389;\r\n" + // empty
-		"2032208484830;н/д\r\n" + // not a number
-		"2057796708311;-1\r\n" + // negative
-		"2025114028366;10\r\n" +
-		"2025114028366;7\r\n" + // duplicate, last wins
-		"no-separator\r\n" +
+	in := "баркод;склад;остаток\r\n" +
+		"2011014104507;Основной;250\r\n" +
+		"2098910072666;Основной;12,5\r\n" + // decimal comma, rounded down
+		"2042656865389;Основной;\r\n" + // empty
+		"2032208484830;Основной;н/д\r\n" + // not a number
+		"2057796708311;Основной;-1\r\n" + // negative
+		"2025114028366;Основной;10\r\n" +
+		"2025114028366;Основной;7\r\n" + // duplicate in same warehouse, last wins
+		"2025114028366;Люберцы;4\r\n" + // same barcode in another warehouse is kept
+		"no-separator\r\n" + // wrong column count
 		"\r\n" +
-		";5\r\n" // empty barcode
+		";Основной;5\r\n" + // empty barcode
+		"2011014104508;;5\r\n" // empty warehouse
 
 	res, err := Parse(strings.NewReader(in))
 	if err != nil {
@@ -28,31 +30,44 @@ func TestParseRules(t *testing.T) {
 	}
 
 	want := map[string]int{
-		"2011014104507": 250,
-		"2098910072666": 12,
-		"2025114028366": 7,
+		"Основной/2011014104507": 250,
+		"Основной/2098910072666": 12,
+		"Основной/2025114028366": 7,
+		"Люберцы/2025114028366":  4,
 	}
 	if len(res.Items) != len(want) {
 		t.Fatalf("items = %d, want %d: %+v", len(res.Items), len(want), res.Items)
 	}
 	for _, it := range res.Items {
-		if want[it.Barcode] != it.Amount {
-			t.Errorf("barcode %s amount = %d, want %d", it.Barcode, it.Amount, want[it.Barcode])
+		key := it.Warehouse + "/" + it.Barcode
+		if want[key] != it.Amount {
+			t.Errorf("%s amount = %d, want %d", key, it.Amount, want[key])
 		}
 	}
 
-	if len(res.Problems) != 5 {
-		t.Fatalf("problems = %d, want 5: %+v", len(res.Problems), res.Problems)
+	if len(res.Problems) != 6 {
+		t.Fatalf("problems = %d, want 6: %+v", len(res.Problems), res.Problems)
 	}
 	if res.Problems[0].Line != 4 || res.Problems[0].Barcode != "2042656865389" {
 		t.Errorf("first problem = %+v, want empty value on line 4", res.Problems[0])
 	}
 }
 
+func TestParseWrongColumnCount(t *testing.T) {
+	// Old two-column format must not be sent silently.
+	res, err := Parse(strings.NewReader("баркод;остаток\n2011014104507;250\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Items) != 0 || len(res.Problems) != 1 {
+		t.Fatalf("items = %+v, problems = %+v", res.Items, res.Problems)
+	}
+}
+
 func TestReadFileStale(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "stocks.csv")
-	if err := os.WriteFile(path, []byte("баркод;остаток\n1;1\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte("баркод;склад;остаток\n1;Основной;1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	old := time.Now().Add(-2 * time.Hour)
@@ -74,14 +89,14 @@ func TestReadFileMissing(t *testing.T) {
 
 func TestReadFileFresh(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "stocks.csv")
-	if err := os.WriteFile(path, []byte("баркод;остаток\n1;3\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte("баркод;склад;остаток\n1;Основной;3\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	res, err := ReadFile(path, time.Hour, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Items) != 1 || res.Items[0].Amount != 3 {
+	if len(res.Items) != 1 || res.Items[0].Amount != 3 || res.Items[0].Warehouse != "Основной" {
 		t.Fatalf("items = %+v", res.Items)
 	}
 }

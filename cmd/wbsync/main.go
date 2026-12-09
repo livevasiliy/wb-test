@@ -60,7 +60,7 @@ func main() {
 	st := status.NewStore()
 	sy := syncer.New(client, st, logger, syncer.Options{
 		History:           hist,
-		WarehouseID:       cfg.WarehouseID,
+		Warehouses:        cfg.Warehouses,
 		ExchangeFile:      cfg.ExchangeFile,
 		ExchangeMaxAge:    cfg.ExchangeMaxAge,
 		Workers:           cfg.Workers,

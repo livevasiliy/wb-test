@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"sort"
 	"sync"
 	"time"
 
@@ -21,7 +22,8 @@ import (
 
 // Options are the pass settings taken from config. Zero values get defaults in New.
 type Options struct {
-	WarehouseID    int64
+	// Warehouses maps the warehouse name used in the exchange file to the WB FBS warehouse ID.
+	Warehouses     map[string]int64
 	ExchangeFile   string
 	ExchangeMaxAge time.Duration
 	Workers        int
@@ -226,25 +228,32 @@ func (s *Syncer) failAttempt(started time.Time, attempt int, source, hash string
 	})
 }
 
-// prepare builds the stock list for one attempt. It reads the exchange file;
-// when the file is missing, stale or unreadable it uses the fallback: stock 1
-// for every size in WB. Barcodes without a WB size are reported as problems.
-// prepare builds the stock values from the file read by RunPass, or the fallback
-// (stock 1 for every size) when the file is unusable.
-func (s *Syncer) prepare(sizes []wbclient.Size, res csvsource.Result, readErr error) ([]wbclient.Stock, []status.Failure) {
+// prepare builds the stock values for one attempt, each tagged with its WB warehouse.
+// It uses the file read by RunPass. When the file is unusable it uses the fallback:
+// stock 1 for every size on every configured warehouse. Barcodes without a WB size,
+// and warehouses missing from the config, are reported as problems.
+func (s *Syncer) prepare(sizes []wbclient.Size, res csvsource.Result, readErr error) ([]sendItem, []status.Failure) {
 	chrtByBarcode := make(map[string]int64, len(sizes))
 	for _, sz := range sizes {
 		if _, ok := chrtByBarcode[sz.SKU]; !ok {
 			chrtByBarcode[sz.SKU] = sz.ChrtID
 		}
 	}
+	warehouses := s.Opt().Warehouses
 
 	if readErr != nil {
 		s.log.Warn("exchange file unusable, using fallback", "file", s.Opt().ExchangeFile, "reason", readErr.Error())
 		s.status.SetIssue(issue.FileIssue(readErr))
-		items := make([]wbclient.Stock, 0, len(sizes))
-		for _, sz := range sizes {
-			items = append(items, wbclient.Stock{ChrtID: sz.ChrtID, Amount: 1})
+		ids := make([]int64, 0, len(warehouses))
+		for _, id := range warehouses {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		items := make([]sendItem, 0, len(sizes)*len(ids))
+		for _, id := range ids {
+			for _, sz := range sizes {
+				items = append(items, sendItem{warehouse: id, stock: wbclient.Stock{ChrtID: sz.ChrtID, Amount: 1}})
+			}
 		}
 		return items, nil
 	}
@@ -254,14 +263,19 @@ func (s *Syncer) prepare(sizes []wbclient.Size, res csvsource.Result, readErr er
 	for _, p := range res.Problems {
 		failed = append(failed, status.Failure{Line: p.Line, Barcode: p.Barcode, Reason: p.Reason})
 	}
-	items := make([]wbclient.Stock, 0, len(res.Items))
+	items := make([]sendItem, 0, len(res.Items))
 	for _, it := range res.Items {
+		whID, ok := warehouses[it.Warehouse]
+		if !ok {
+			failed = append(failed, status.Failure{Line: it.Line, Barcode: it.Barcode, Reason: fmt.Sprintf("склад %q не настроен в WB_WAREHOUSES", it.Warehouse)})
+			continue
+		}
 		chrt, ok := chrtByBarcode[it.Barcode]
 		if !ok {
 			failed = append(failed, status.Failure{Line: it.Line, Barcode: it.Barcode, Reason: "баркод не найден в WB"})
 			continue
 		}
-		items = append(items, wbclient.Stock{ChrtID: chrt, Amount: it.Amount})
+		items = append(items, sendItem{warehouse: whID, stock: wbclient.Stock{ChrtID: chrt, Amount: it.Amount}})
 	}
 	return items, failed
 }
@@ -303,20 +317,45 @@ func (s *Syncer) recordPass(started time.Time, attempts int, source, hash string
 	})
 }
 
+// sendItem is one stock value and the WB warehouse it belongs to.
+type sendItem struct {
+	warehouse int64
+	stock     wbclient.Stock
+}
+
+// batchReq is one PUT request: up to BatchSize stocks for a single warehouse.
+type batchReq struct {
+	warehouse int64
+	stocks    []wbclient.Stock
+}
+
 // plan is the work of one attempt: the batches to send and which of them WB has
 // accepted so far.
 type plan struct {
-	items    []wbclient.Stock
-	batches  [][]wbclient.Stock
+	items    []sendItem
+	batches  []batchReq
 	acked    []bool
 	problems []status.Failure
 	source   string
 }
 
-func newPlan(items []wbclient.Stock, problems []status.Failure, source string, batchSize int) *plan {
+// newPlan groups items by warehouse (in order of first appearance) and cuts each
+// group into batches of at most batchSize, because WB takes one warehouse per request.
+func newPlan(items []sendItem, problems []status.Failure, source string, batchSize int) *plan {
 	p := &plan{items: items, problems: problems, source: source}
-	for start := 0; start < len(items); start += batchSize {
-		p.batches = append(p.batches, items[start:min(start+batchSize, len(items))])
+	byWarehouse := make(map[int64][]wbclient.Stock)
+	var order []int64
+	for _, it := range items {
+		if _, seen := byWarehouse[it.warehouse]; !seen {
+			order = append(order, it.warehouse)
+		}
+		byWarehouse[it.warehouse] = append(byWarehouse[it.warehouse], it.stock)
+	}
+	for _, wh := range order {
+		stocks := byWarehouse[wh]
+		for start := 0; start < len(stocks); start += batchSize {
+			p.batches = append(p.batches, batchReq{warehouse: wh, stocks: stocks[start:min(start+batchSize, len(stocks))]})
+		}
 	}
 	p.acked = make([]bool, len(p.batches))
 	return p
@@ -358,14 +397,14 @@ func (s *Syncer) sendPending(ctx context.Context, p *plan) (int, error) {
 				if !s.pause.wait(ctx) {
 					continue
 				}
-				batch := p.batches[i]
-				err := s.client.UpdateStocks(ctx, s.Opt().WarehouseID, batch)
+				b := p.batches[i]
+				err := s.client.UpdateStocks(ctx, b.warehouse, b.stocks)
 				mu.Lock()
 				switch {
 				case err == nil:
 					p.acked[i] = true
-					updated += len(batch)
-					s.status.AddProgress(len(batch), len(batch))
+					updated += len(b.stocks)
+					s.status.AddProgress(len(b.stocks), len(b.stocks))
 				case isRateLimited(err):
 					if rateErr == nil {
 						rateErr = err

@@ -58,7 +58,7 @@ func TestOnceAgainstFakeWB(t *testing.T) {
 	dir := t.TempDir()
 	stocksPath = filepath.Join(dir, "stocks.csv")
 	// 100 and 200 exist in WB, 999 does not, and a bad amount is a problem row.
-	csv := "баркод;остаток\r\n100;5\r\n200;7\r\n999;3\r\n300;н/д\r\n"
+	csv := "баркод;склад;остаток\r\n100;Основной;5\r\n200;Основной;7\r\n999;Основной;3\r\n300;Основной;н/д\r\n"
 	if err := os.WriteFile(stocksPath, []byte(csv), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestOnceAgainstFakeWB(t *testing.T) {
 	cmd := exec.Command("go", "run", ".", "-once", "-env", envFile)
 	cmd.Env = append(os.Environ(),
 		"WB_TOKEN=test-token",
-		"WB_WAREHOUSE_ID=42",
+		"WB_WAREHOUSES=Основной=42",
 		"WB_CONTENT_URL="+srv.URL,
 		"WB_MARKETPLACE_URL="+srv.URL,
 		"WB_COMMON_URL="+srv.URL,

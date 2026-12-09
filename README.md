@@ -5,7 +5,7 @@
 ## Запуск в Docker
 
 ```sh
-cp .env.example .env          # WB_TOKEN, WB_WAREHOUSE_ID
+cp .env.example .env          # WB_TOKEN, WB_WAREHOUSES
 mkdir -p exchange && cp /путь/к/выгрузке/stocks.csv exchange/
 docker compose up -d --build
 ```
@@ -28,7 +28,7 @@ npm run dev        # http://localhost:5173, /api проксируется на 1
 Нужен Go 1.22+ для сборки.
 
 ```sh
-cp .env.example .env          # заполнить WB_TOKEN и WB_WAREHOUSE_ID
+cp .env.example .env          # заполнить WB_TOKEN и WB_WAREHOUSES
 go build -o bin/wbsync ./cmd/wbsync
 
 ./bin/wbsync -once            # один проход (шаг «Проверка»)
@@ -45,7 +45,7 @@ go build -o bin/wbsync ./cmd/wbsync
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
 | `WB_TOKEN` | — | токен продавца (обязательна) |
-| `WB_WAREHOUSE_ID` | — | ID склада FBS (обязательна) |
+| `WB_WAREHOUSES` | — | склады FBS: `имя=ID` через запятую, имя — как в колонке «склад» файла выгрузки (обязательна) |
 | `WB_CONTENT_URL` | `https://content-api.essentq.ru` | API контента |
 | `WB_MARKETPLACE_URL` | `https://marketplace-api.essentq.ru` | API маркетплейса |
 | `WB_COMMON_URL` | `https://common-api.essentq.ru` | общие методы (`/ping` при старте) |

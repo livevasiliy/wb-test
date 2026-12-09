@@ -65,7 +65,7 @@ func FromError(err error) *Issue {
 	case apiErr.Status == http.StatusNotFound:
 		return &Issue{
 			Severity: "error", Code: "not_found", Title: "Склад или метод не найден",
-			Message: "WB не нашёл склад или адрес запроса. Проверьте WB_WAREHOUSE_ID в .env (склад должен быть FBS вашего продавца).",
+			Message: "WB не нашёл склад или адрес запроса. Проверьте ID складов в WB_WAREHOUSES в .env (склады должны быть FBS вашего продавца).",
 			Actions: []string{ActionCheckAcc}, Raw: raw,
 		}
 	case apiErr.Status >= 500:
