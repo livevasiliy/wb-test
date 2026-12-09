@@ -44,15 +44,14 @@ type Result struct {
 // ErrStale is returned when the file is missing or older than maxAge.
 var ErrStale = errors.New("exchange file is missing or stale")
 
-// ReadFile checks the file age and parses it. If the file is missing or older
-// than maxAge, it returns ErrStale so the caller can switch to fallback.
+// ReadFile reads and parses the file. If the file is missing or older than
+// maxAge, it returns ErrStale so the caller can switch to fallback. The hash is
+// set whenever the file could be read, also when it is stale, so the caller can
+// tell whether the same content was already handled.
 func ReadFile(path string, maxAge time.Duration, now time.Time) (Result, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: %v", ErrStale, err)
-	}
-	if now.Sub(fi.ModTime()) > maxAge {
-		return Result{}, fmt.Errorf("%w: modified %s", ErrStale, fi.ModTime().Format(time.RFC3339))
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -66,6 +65,9 @@ func ReadFile(path string, maxAge time.Duration, now time.Time) (Result, error) 
 	res.Hash = hex.EncodeToString(sum[:])
 	res.Size = int64(len(data))
 	res.ModTime = fi.ModTime()
+	if now.Sub(fi.ModTime()) > maxAge {
+		return res, fmt.Errorf("%w: modified %s", ErrStale, fi.ModTime().Format(time.RFC3339))
+	}
 	return res, nil
 }
 

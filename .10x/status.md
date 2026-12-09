@@ -9,6 +9,10 @@
 - [x] JSON API и React-интерфейс `web/` (shadcn: card, table, badge, tabs, button, scroll-area, separator)
 - [x] `Dockerfile`, `.dockerignore`, `docker-compose.yml`
 
+**Безопасность (2026-12-08):** модель угроз уточнена, находки F1–F4 записаны в `decisions/security/wb-stock-sync.md`, отчёт в `reviews/2026-12-08-security-review.md`. F1 и F2 закрыты (вариант A внедрён). F3 принято, F4 проверено.
+
+**QA (2026-12-08):** текущее покрытие и пробелы записаны в `decisions/qa/wb-stock-sync.md`, отчёт в `reviews/2026-12-08-qa-report.md`. Тесты не добавлялись, ждём согласия с подходом A.
+
 **Открыто:**
 - Подтверждение пользователя: 135 баркодов вне учебного WB попадают в «не прошло» (поведение по умолчанию).
 - Дефолт `REQUESTS_PER_SECOND=1` вызывает 429 в песочнице. Для учебного WB нужен 0.5 (сейчас задаётся переменной окружения).

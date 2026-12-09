@@ -34,6 +34,10 @@ type fakeWB struct {
 	auth      string           // expected Authorization value
 	badAuth   int32            // requests with a wrong Authorization header
 	skuUsed   int32            // requests that used "sku" instead of "chrtId"
+	failOn    int32            // 1-based PUT number to answer with HTTP 500 once (0 = none)
+	slowFirst int32            // number of first stock PUTs to delay by slow
+	slow      time.Duration    // delay of the slowed PUTs
+	onPut     func(n int32)    // called with the 1-based PUT number before answering
 }
 
 func (f *fakeWB) handler() http.Handler {
@@ -54,7 +58,13 @@ func (f *fakeWB) handler() http.Handler {
 		json.NewEncoder(w).Encode(map[string]any{"cards": cards, "cursor": map[string]any{"total": 0, "nmID": 0}})
 	})
 	mux.HandleFunc("/api/v3/stocks/", func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&f.puts, 1)
+		n := atomic.AddInt32(&f.puts, 1)
+		if f.onPut != nil {
+			f.onPut(n)
+		}
+		if f.slow > 0 && atomic.AddInt32(&f.slowFirst, -1) >= 0 {
+			time.Sleep(f.slow)
+		}
 		if r.Header.Get("Authorization") != f.auth {
 			atomic.AddInt32(&f.badAuth, 1)
 		}
@@ -87,6 +97,10 @@ func (f *fakeWB) handler() http.Handler {
 			http.Error(w, `{"title":"too many requests"}`, http.StatusTooManyRequests)
 			return
 		}
+		if n == f.failOn {
+			http.Error(w, `{"error":"boom on batch"}`, http.StatusInternalServerError)
+			return
+		}
 		if atomic.LoadInt32(&f.failFirst) > 0 {
 			atomic.AddInt32(&f.failFirst, -1)
 			http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
@@ -100,6 +114,18 @@ func (f *fakeWB) handler() http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	return mux
+}
+
+// accepted returns a copy of the accepted updates, safe to read while a
+// timed-out request may still be running on the server.
+func (f *fakeWB) accepted() map[int64]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[int64]int, len(f.received))
+	for k, v := range f.received {
+		out[k] = v
+	}
+	return out
 }
 
 func newFixture(t *testing.T, fw *fakeWB, opt Options) (*Syncer, *status.Store) {
@@ -336,3 +362,33 @@ func TestUnchangedFileIsNotSentAgain(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// A stale file falls back to stock 1 once; the next minute with the same stale
+// content must not send the fallback again.
+func TestStaleFileFallbackIsNotSentAgain(t *testing.T) {
+	fw := newWB(map[string]int64{"1": 101, "2": 102})
+	path := writeCSV(t, "баркод;остаток\n1;5\n2;7\n", 2*time.Hour)
+	hist, err := history.Open(filepath.Join(t.TempDir(), "history.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hist.Close()
+	sy, st := newFixture(t, fw, Options{WarehouseID: 42, ExchangeFile: path, ExchangeMaxAge: time.Hour, History: hist})
+
+	if err := sy.RunPass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	sent := atomic.LoadInt32(&fw.puts)
+	if sent == 0 {
+		t.Fatal("first stale pass must send the fallback")
+	}
+	if err := sy.RunPass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&fw.puts); got != sent {
+		t.Fatalf("PUT count = %d after the same stale file, want %d", got, sent)
+	}
+	if p := st.Snapshot(); !p.Skipped || p.Source != "fallback" {
+		t.Fatalf("pass = %+v, want skipped fallback", p)
+	}
+}

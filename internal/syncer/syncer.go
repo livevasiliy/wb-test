@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"sync"
 	"time"
@@ -44,17 +45,54 @@ type Syncer struct {
 	client *wbclient.Client
 	status *status.Store
 	log    *slog.Logger
-	opt    Options
 	now    func() time.Time
+	pause  *pauser
+
+	mu  sync.RWMutex
+	opt Options
 }
+
+// Opt returns the current options. SetOptions changes them for the next pass.
+func (s *Syncer) Opt() Options {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.opt
+}
+
+// SetOptions replaces the options. Defaults are applied as in New.
+func (s *Syncer) SetOptions(opt Options) {
+	opt = withDefaults(opt)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.opt = opt
+}
+
+// Pause stops sending at the next batch boundary. Resume continues the pass.
+func (s *Syncer) Pause() { s.pause.Pause() }
+
+// Resume lets a paused pass continue.
+func (s *Syncer) Resume() { s.pause.Resume() }
+
+// Paused reports whether sending is paused.
+func (s *Syncer) Paused() bool { return s.pause.IsPaused() }
 
 // New creates a syncer. now may be nil (time.Now is used).
 func New(client *wbclient.Client, st *status.Store, log *slog.Logger, opt Options, now func() time.Time) *Syncer {
+	if now == nil {
+		now = time.Now
+	}
+	return &Syncer{client: client, status: st, log: log, opt: withDefaults(opt), now: now, pause: &pauser{}}
+}
+
+func withDefaults(opt Options) Options {
 	if opt.Workers < 1 {
 		opt.Workers = 20
 	}
 	if opt.BatchSize < 1 || opt.BatchSize > 1000 {
 		opt.BatchSize = 1000 // WB accepts 1..1000 stock items per request
+	}
+	if opt.RequestsPerSecond <= 0 {
+		opt.RequestsPerSecond = 1
 	}
 	if opt.BackoffMin == 0 {
 		opt.BackoffMin = 5 * time.Second
@@ -68,10 +106,7 @@ func New(client *wbclient.Client, st *status.Store, log *slog.Logger, opt Option
 	if opt.RateLimitMax == 0 {
 		opt.RateLimitMax = 10 * time.Minute
 	}
-	if now == nil {
-		now = time.Now
-	}
-	return &Syncer{client: client, status: st, log: log, opt: opt, now: now}
+	return opt
 }
 
 // RunPass performs one full pass and retries it until every batch succeeds
@@ -81,30 +116,49 @@ func New(client *wbclient.Client, st *status.Store, log *slog.Logger, opt Option
 // unchanged since the last successful file pass, nothing is sent.
 func (s *Syncer) RunPass(ctx context.Context) error {
 	started := s.now()
+	if !s.pause.wait(ctx) {
+		return ctx.Err()
+	}
 	s.status.Begin("file", started)
 	s.log.Info("pass started")
 
-	if res, err := csvsource.ReadFile(s.opt.ExchangeFile, s.opt.ExchangeMaxAge, s.now()); err == nil {
+	res, readErr := csvsource.ReadFile(s.Opt().ExchangeFile, s.Opt().ExchangeMaxAge, s.now())
+	source := "file"
+	if readErr != nil {
+		source = "fallback"
+	}
+	hash := res.Hash
+	fileRows := len(res.Items) + len(res.Problems)
+	s.status.SetFile(hash, fileRows)
+	if hash != "" {
 		s.observeFile(&res)
-		if s.unchangedSinceLastPass(res.Hash) {
-			s.status.Skip(s.now(), len(res.Items))
-			s.log.Info("pass skipped: file unchanged since the last pass", "hash", res.Hash)
-			return nil
+	}
+	if last, ok := s.unchangedSinceLastPass(source, hash); ok {
+		s.status.Skip(s.now(), source, last.Total)
+		s.recordSkip(started, source, hash, fileRows, last.Total)
+		if readErr != nil {
+			// Skip clears the problem; keep the file warning visible while the fallback stands.
+			s.status.SetIssue(issue.FileIssue(readErr))
 		}
+		s.log.Info("pass skipped: same file content already sent", "source", source, "hash", hash)
+		return nil
 	}
 
 	var sizes []wbclient.Size // fetched once per pass, reused across attempts
-	backoff := s.opt.BackoffMin
-	rateWait := s.opt.RateLimitWait
+	backoff := s.Opt().BackoffMin
+	rateWait := s.Opt().RateLimitWait
 	for attempt := 1; ; attempt++ {
+		if !s.pause.wait(ctx) {
+			return ctx.Err()
+		}
 		s.status.Attempt(attempt, nil)
 
 		if sizes == nil {
 			fetched, err := s.client.ListSizes(ctx)
 			if err != nil {
 				wrapped := fmt.Errorf("list WB sizes: %w", err)
-				s.failAttempt(started, attempt, "—", "", wrapped)
-				wait := nextWait(err, &backoff, &rateWait, s.opt)
+				s.failAttempt(started, attempt, "—", "", 0, wrapped)
+				wait := nextWait(err, &backoff, &rateWait, s.Opt())
 				if !s.retryOrStop(ctx, attempt, wrapped, wait) {
 					return ctx.Err()
 				}
@@ -113,56 +167,60 @@ func (s *Syncer) RunPass(ctx context.Context) error {
 			sizes = fetched
 		}
 
-		items, problems, source, res := s.prepare(sizes)
+		// Every attempt sends the whole file again, as the brief requires.
+		items, problems := s.prepare(sizes, res, readErr)
 		s.status.SetSource(source)
 		s.status.StartAttempt(len(items))
-		hash := ""
-		if res != nil {
-			hash = res.Hash
-		}
+		pl := newPlan(items, problems, source, s.Opt().BatchSize)
 
-		updated, sendErr := s.sendAll(ctx, items)
+		_, sendErr := s.sendPending(ctx, pl)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if sendErr != nil {
-			s.failAttempt(started, attempt, source, hash, sendErr)
-			wait := nextWait(sendErr, &backoff, &rateWait, s.opt)
+			s.failAttempt(started, attempt, source, hash, fileRows, sendErr)
+			wait := nextWait(sendErr, &backoff, &rateWait, s.Opt())
 			if !s.retryOrStop(ctx, attempt, sendErr, wait) {
 				return ctx.Err()
 			}
 			continue
 		}
 
-		s.status.Finish(s.now(), len(items), updated, problems)
-		s.recordPass(started, attempt, source, hash, len(items), updated, problems, "")
+		updated := len(pl.items)
+		s.status.Finish(s.now(), len(pl.items), updated, pl.problems)
+		s.recordPass(started, attempt, source, hash, fileRows, len(pl.items), updated, pl.problems, "")
 		s.log.Info("pass finished", "source", source, "attempts", attempt,
-			"total", len(items), "updated", updated, "failed", len(problems))
+			"total", len(pl.items), "updated", updated, "failed", len(pl.problems))
 		return nil
 	}
 }
 
-// unchangedSinceLastPass reports whether the last recorded pass was a successful
-// pass over this exact file content. Fallback passes never count.
-func (s *Syncer) unchangedSinceLastPass(hash string) bool {
-	if s.opt.History == nil || hash == "" {
-		return false
+// unchangedSinceLastPass returns the last recorded pass when it was successful,
+// used the same source (file or fallback) and the same file content. Then sending
+// again would only repeat the same values.
+func (s *Syncer) unchangedSinceLastPass(source, hash string) (history.Pass, bool) {
+	if s.Opt().History == nil || hash == "" {
+		return history.Pass{}, false
 	}
-	last, ok := s.opt.History.LastPass()
-	return ok && last.LastError == "" && last.Source == "file" && last.FileHash == hash
+	last, ok := s.Opt().History.LastPass()
+	if !ok || last.LastError != "" || last.Source != source || last.FileHash != hash {
+		return history.Pass{}, false
+	}
+	return last, true
 }
 
 // failAttempt records a failed attempt in the history so the UI shows it.
-func (s *Syncer) failAttempt(started time.Time, attempt int, source, hash string, err error) {
-	if s.opt.History == nil {
+func (s *Syncer) failAttempt(started time.Time, attempt int, source, hash string, fileRows int, err error) {
+	if s.Opt().History == nil {
 		return
 	}
-	s.opt.History.AddPass(history.Pass{
+	s.Opt().History.AddPass(history.Pass{
 		Started:   started,
 		Finished:  s.now(),
 		Source:    source,
 		Attempts:  attempt,
 		FileHash:  hash,
+		FileRows:  fileRows,
 		Failed:    []history.Failure{},
 		LastError: err.Error(),
 	})
@@ -171,7 +229,9 @@ func (s *Syncer) failAttempt(started time.Time, attempt int, source, hash string
 // prepare builds the stock list for one attempt. It reads the exchange file;
 // when the file is missing, stale or unreadable it uses the fallback: stock 1
 // for every size in WB. Barcodes without a WB size are reported as problems.
-func (s *Syncer) prepare(sizes []wbclient.Size) ([]wbclient.Stock, []status.Failure, string, *csvsource.Result) {
+// prepare builds the stock values from the file read by RunPass, or the fallback
+// (stock 1 for every size) when the file is unusable.
+func (s *Syncer) prepare(sizes []wbclient.Size, res csvsource.Result, readErr error) ([]wbclient.Stock, []status.Failure) {
 	chrtByBarcode := make(map[string]int64, len(sizes))
 	for _, sz := range sizes {
 		if _, ok := chrtByBarcode[sz.SKU]; !ok {
@@ -179,15 +239,14 @@ func (s *Syncer) prepare(sizes []wbclient.Size) ([]wbclient.Stock, []status.Fail
 		}
 	}
 
-	res, err := csvsource.ReadFile(s.opt.ExchangeFile, s.opt.ExchangeMaxAge, s.now())
-	if err != nil {
-		s.log.Warn("exchange file unusable, using fallback", "file", s.opt.ExchangeFile, "reason", err.Error())
-		s.status.SetIssue(issue.FileIssue(err))
+	if readErr != nil {
+		s.log.Warn("exchange file unusable, using fallback", "file", s.Opt().ExchangeFile, "reason", readErr.Error())
+		s.status.SetIssue(issue.FileIssue(readErr))
 		items := make([]wbclient.Stock, 0, len(sizes))
 		for _, sz := range sizes {
 			items = append(items, wbclient.Stock{ChrtID: sz.ChrtID, Amount: 1})
 		}
-		return items, nil, "fallback", nil
+		return items, nil
 	}
 
 	s.status.SetIssue(nil)
@@ -204,15 +263,15 @@ func (s *Syncer) prepare(sizes []wbclient.Size) ([]wbclient.Stock, []status.Fail
 		}
 		items = append(items, wbclient.Stock{ChrtID: chrt, Amount: it.Amount})
 	}
-	return items, failed, "file", &res
+	return items, failed
 }
 
 // observeFile records the file version if its content changed since the last pass.
 func (s *Syncer) observeFile(res *csvsource.Result) {
-	if s.opt.History == nil {
+	if s.Opt().History == nil {
 		return
 	}
-	s.opt.History.ObserveFile(history.FileVersion{
+	s.Opt().History.ObserveFile(history.FileVersion{
 		Hash:     res.Hash,
 		Size:     res.Size,
 		ModTime:  res.ModTime,
@@ -222,15 +281,15 @@ func (s *Syncer) observeFile(res *csvsource.Result) {
 }
 
 // recordPass stores a finished pass with its unsent rows and their reasons.
-func (s *Syncer) recordPass(started time.Time, attempts int, source, hash string, total, updated int, failed []status.Failure, lastErr string) {
-	if s.opt.History == nil {
+func (s *Syncer) recordPass(started time.Time, attempts int, source, hash string, fileRows, total, updated int, failed []status.Failure, lastErr string) {
+	if s.Opt().History == nil {
 		return
 	}
 	rows := make([]history.Failure, 0, len(failed))
 	for _, f := range failed {
 		rows = append(rows, history.Failure{Line: f.Line, Barcode: f.Barcode, Reason: f.Reason})
 	}
-	s.opt.History.AddPass(history.Pass{
+	s.Opt().History.AddPass(history.Pass{
 		Started:   started,
 		Finished:  s.now(),
 		Source:    source,
@@ -238,18 +297,44 @@ func (s *Syncer) recordPass(started time.Time, attempts int, source, hash string
 		Total:     total,
 		Updated:   updated,
 		FileHash:  hash,
+		FileRows:  fileRows,
 		Failed:    rows,
 		LastError: lastErr,
 	})
 }
 
-// sendAll splits items into batches and sends them with a fixed worker pool,
-// paced to RequestsPerSecond. Without a 429 it sends every batch and returns the
-// number of accepted items with the first error. On HTTP 429 it stops sending
-// new batches at once and returns that 429 error, so the pass waits instead of
-// hammering WB, which bans the token for repeated 429s.
-func (s *Syncer) sendAll(ctx context.Context, items []wbclient.Stock) (int, error) {
-	batches := make(chan []wbclient.Stock)
+// plan is the work of one attempt: the batches to send and which of them WB has
+// accepted so far.
+type plan struct {
+	items    []wbclient.Stock
+	batches  [][]wbclient.Stock
+	acked    []bool
+	problems []status.Failure
+	source   string
+}
+
+func newPlan(items []wbclient.Stock, problems []status.Failure, source string, batchSize int) *plan {
+	p := &plan{items: items, problems: problems, source: source}
+	for start := 0; start < len(items); start += batchSize {
+		p.batches = append(p.batches, items[start:min(start+batchSize, len(items))])
+	}
+	p.acked = make([]bool, len(p.batches))
+	return p
+}
+
+// sendPending sends every batch of p that WB has not accepted yet, with a fixed
+// worker pool, paced to RequestsPerSecond. A failed attempt is retried from the
+// start of the file by the caller. On HTTP 429 no new batch is sent and the 429
+// error is returned, so the pass waits instead of hammering WB, which bans the
+// token for repeated 429s. It returns the number of positions accepted here.
+func (s *Syncer) sendPending(ctx context.Context, p *plan) (int, error) {
+	pending := make([]int, 0, len(p.batches))
+	for i := range p.batches {
+		if !p.acked[i] {
+			pending = append(pending, i)
+		}
+	}
+	work := make(chan int)
 	stop := make(chan struct{})
 	var stopOnce sync.Once
 
@@ -260,26 +345,27 @@ func (s *Syncer) sendAll(ctx context.Context, items []wbclient.Stock) (int, erro
 		rateErr  error
 		wg       sync.WaitGroup
 	)
-	for range s.opt.Workers {
+	for range s.Opt().Workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for batch := range batches {
+			for i := range work {
 				select {
 				case <-stop:
 					continue
 				default:
 				}
-				err := s.client.UpdateStocks(ctx, s.opt.WarehouseID, batch)
-				if err == nil {
-					s.status.AddProgress(len(batch), len(batch))
-				} else {
-					s.status.AddProgress(len(batch), 0)
+				if !s.pause.wait(ctx) {
+					continue
 				}
+				batch := p.batches[i]
+				err := s.client.UpdateStocks(ctx, s.Opt().WarehouseID, batch)
 				mu.Lock()
 				switch {
 				case err == nil:
+					p.acked[i] = true
 					updated += len(batch)
+					s.status.AddProgress(len(batch), len(batch))
 				case isRateLimited(err):
 					if rateErr == nil {
 						rateErr = err
@@ -296,17 +382,16 @@ func (s *Syncer) sendAll(ctx context.Context, items []wbclient.Stock) (int, erro
 	}
 
 feed:
-	for start := 0; start < len(items); start += s.opt.BatchSize {
-		end := min(start+s.opt.BatchSize, len(items))
+	for _, i := range pending {
 		select {
-		case batches <- items[start:end]:
+		case work <- i:
 		case <-stop:
 			break feed
 		case <-ctx.Done():
 			break feed
 		}
 	}
-	close(batches)
+	close(work)
 	wg.Wait()
 
 	if err := ctx.Err(); err != nil {
@@ -324,11 +409,20 @@ func nextWait(err error, backoff, rateWait *time.Duration, opt Options) time.Dur
 	if isRateLimited(err) {
 		w := *rateWait
 		*rateWait = min(*rateWait*2, opt.RateLimitMax)
-		return w
+		return jitter(w)
 	}
 	w := *backoff
 	*backoff = min(*backoff*2, opt.BackoffMax)
-	return w
+	return jitter(w)
+}
+
+// jitter adds up to 20% to a wait, so that retries do not hit WB at the same
+// moment as other passes or instances.
+func jitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return d
+	}
+	return d + time.Duration(rand.Int64N(int64(d)/5+1))
 }
 
 // retryOrStop records the failure, waits, and reports whether the pass should
@@ -336,7 +430,10 @@ func nextWait(err error, backoff, rateWait *time.Duration, opt Options) time.Dur
 func (s *Syncer) retryOrStop(ctx context.Context, attempt int, err error, wait time.Duration) bool {
 	s.status.Attempt(attempt+1, err)
 	s.log.Warn("pass failed, retrying", "attempt", attempt, "error", err.Error(), "wait", wait.String())
-	if !sleep(ctx, wait) {
+	s.status.SetNextRun(time.Now().Add(wait))
+	ok := sleep(ctx, wait)
+	s.status.SetNextRun(time.Time{})
+	if !ok {
 		return false
 	}
 	return ctx.Err() == nil
@@ -364,4 +461,22 @@ func sleepUntil(ctx context.Context, at time.Time) bool {
 	case <-ctx.Done():
 		return false
 	}
+}
+
+// recordSkip stores a pass that was skipped because the file did not change, so
+// the history shows every minute, not only the passes that sent something.
+func (s *Syncer) recordSkip(started time.Time, source, hash string, fileRows, total int) {
+	if s.Opt().History == nil {
+		return
+	}
+	s.Opt().History.AddPass(history.Pass{
+		Started:  started,
+		Finished: s.now(),
+		Source:   source,
+		Total:    total,
+		FileRows: fileRows,
+		FileHash: hash,
+		Failed:   []history.Failure{},
+		Skipped:  true,
+	})
 }

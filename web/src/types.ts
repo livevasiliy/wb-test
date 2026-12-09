@@ -21,10 +21,14 @@ export interface CurrentPass {
   attempt: number
   updated: number
   total: number
+  fileRows: number
   processed: number
   failed: Failure[]
   lastError?: string
   skipped: boolean
+  paused: boolean
+  nextRun?: string
+  fileHash?: string
   issue?: Issue
 }
 
@@ -35,10 +39,12 @@ export interface Pass {
   source: string
   attempts: number
   total: number
+  fileRows: number
   updated: number
   fileHash?: string
   failed: Failure[]
   lastError?: string
+  skipped?: boolean
 }
 
 export interface FileVersion {
@@ -51,12 +57,15 @@ export interface FileVersion {
 }
 
 export interface RequestRecord {
+  id: number
   time: string
   method: string
   url: string
   status: number
   durationMs: number
   error?: string
+  reqHeaders?: Record<string, string>
+  respContentType?: string
   reqBody?: string
   respBody?: string
   truncated?: boolean

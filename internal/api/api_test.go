@@ -29,7 +29,9 @@ func newHandler(t *testing.T, webDir string) (http.Handler, *history.Store) {
 func get(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Host = "127.0.0.1:8080"
+	h.ServeHTTP(rr, req)
 	return rr
 }
 

@@ -20,11 +20,15 @@ type Pass struct {
 	Started   time.Time    `json:"started"`
 	Finished  time.Time    `json:"finished"`
 	Running   bool         `json:"running"`
-	Skipped   bool         `json:"skipped"` // file unchanged since the last successful pass: nothing sent
-	Source    string       `json:"source"`  // "file" or "fallback"
+	Paused    bool         `json:"paused"`
+	NextRun   *time.Time   `json:"nextRun,omitempty"`  // when the next request/pass is scheduled to start
+	FileHash  string       `json:"fileHash,omitempty"` // sha256 of the file content
+	Skipped   bool         `json:"skipped"`            // file unchanged since the last successful pass: nothing sent
+	Source    string       `json:"source"`             // "file" or "fallback"
 	Attempt   int          `json:"attempt"`
 	Updated   int          `json:"updated"`
 	Total     int          `json:"total"`
+	FileRows  int          `json:"fileRows"`  // all data rows in the file
 	Processed int          `json:"processed"` // positions whose batch has been answered (ok or error) in this attempt
 	Failed    []Failure    `json:"failed"`
 	LastError string       `json:"lastError,omitempty"`
@@ -44,7 +48,34 @@ func NewStore() *Store { return &Store{} }
 func (s *Store) Begin(source string, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pass = Pass{Started: now, Running: true, Source: source, Attempt: 1}
+	paused := s.pass.Paused
+	s.pass = Pass{Started: now, Running: true, Source: source, Attempt: 1, Paused: paused}
+}
+
+// SetFile records the sha256 and the number of data rows of the file the current pass works on.
+func (s *Store) SetFile(hash string, rows int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pass.FileHash = hash
+	s.pass.FileRows = rows
+}
+
+// SetNextRun records when the next pass or retry starts. A zero time clears it.
+func (s *Store) SetNextRun(at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if at.IsZero() {
+		s.pass.NextRun = nil
+		return
+	}
+	s.pass.NextRun = &at
+}
+
+// SetPaused records whether the sync loop is paused.
+func (s *Store) SetPaused(paused bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pass.Paused = paused
 }
 
 // SetSource records where the stock values come from for the current pass.
@@ -82,14 +113,15 @@ func (s *Store) Attempt(n int, lastErr error) {
 	}
 }
 
-// Skip records a pass that was not needed because the file did not change.
-func (s *Store) Skip(now time.Time, total int) {
+// Skip records a pass that was not needed because the same file content was
+// already sent with the same source.
+func (s *Store) Skip(now time.Time, source string, total int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pass.Finished = now
 	s.pass.Running = false
 	s.pass.Skipped = true
-	s.pass.Source = "file"
+	s.pass.Source = source
 	s.pass.Total = total
 	s.pass.Processed = 0
 	s.pass.Updated = 0

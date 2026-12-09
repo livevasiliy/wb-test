@@ -21,15 +21,18 @@ const bodyLimit = 4000
 
 // Request is one WB call as shown in the request history.
 type Request struct {
-	Time       time.Time `json:"time"`
-	Method     string    `json:"method"`
-	URL        string    `json:"url"`
-	Status     int       `json:"status"`
-	DurationMS int64     `json:"durationMs"`
-	Error      string    `json:"error,omitempty"`
-	ReqBody    string    `json:"reqBody,omitempty"`
-	RespBody   string    `json:"respBody,omitempty"`
-	Truncated  bool      `json:"truncated,omitempty"`
+	ID              int               `json:"id"`
+	Time            time.Time         `json:"time"`
+	Method          string            `json:"method"`
+	URL             string            `json:"url"`
+	Status          int               `json:"status"`
+	DurationMS      int64             `json:"durationMs"`
+	Error           string            `json:"error,omitempty"`
+	ReqHeaders      map[string]string `json:"reqHeaders,omitempty"`
+	RespContentType string            `json:"respContentType,omitempty"`
+	ReqBody         string            `json:"reqBody,omitempty"`
+	RespBody        string            `json:"respBody,omitempty"`
+	Truncated       bool              `json:"truncated,omitempty"`
 }
 
 // Failure is one row that was not sent to WB, with its reason.
@@ -47,10 +50,12 @@ type Pass struct {
 	Source    string    `json:"source"`
 	Attempts  int       `json:"attempts"`
 	Total     int       `json:"total"`
+	FileRows  int       `json:"fileRows"` // all data rows in the file, including rows that were not sent
 	Updated   int       `json:"updated"`
 	FileHash  string    `json:"fileHash,omitempty"`
 	Failed    []Failure `json:"failed"`
 	LastError string    `json:"lastError,omitempty"`
+	Skipped   bool      `json:"skipped,omitempty"` // file unchanged: nothing was sent
 }
 
 // FileVersion is one distinct content of the exchange file, first seen at FirstSeen.
@@ -73,11 +78,13 @@ const (
 // Store is safe for concurrent use.
 type Store struct {
 	mu       sync.Mutex
+	path     string
 	f        *os.File
 	requests []Request
 	passes   []Pass
 	files    []FileVersion
 	nextPass int
+	nextReq  int
 }
 
 // line is the on-disk form of one record.
@@ -93,7 +100,7 @@ func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	s := &Store{nextPass: 1}
+	s := &Store{path: path, nextPass: 1, nextReq: 1}
 	if err := s.load(path); err != nil {
 		return nil, err
 	}
@@ -123,7 +130,11 @@ func (s *Store) load(path string) error {
 		}
 		switch {
 		case l.Kind == "request" && l.Request != nil:
-			s.keepRequest(*l.Request)
+			rec := *l.Request
+			s.nextReq = max(s.nextReq, rec.ID+1)
+			rec.ReqBody, rec.Truncated = clip(rec.ReqBody, false)
+			rec.RespBody, rec.Truncated = clip(rec.RespBody, rec.Truncated)
+			s.keepRequest(rec)
 		case l.Kind == "pass" && l.Pass != nil:
 			s.keepPass(*l.Pass)
 			s.nextPass = max(s.nextPass, l.Pass.ID+1)
@@ -134,18 +145,47 @@ func (s *Store) load(path string) error {
 	return sc.Err()
 }
 
-// RecordRequest implements wbclient.Recorder.
+// RecordRequest implements wbclient.Recorder. The file keeps the full bodies,
+// memory and the request list keep only the first bodyLimit characters.
 func (s *Store) RecordRequest(r wbclient.Record) {
-	req := Request{
+	full := Request{
 		Time: r.Time, Method: r.Method, URL: r.URL, Status: r.Status,
 		DurationMS: r.DurationMS, Error: r.Error,
+		ReqHeaders: r.ReqHeaders, RespContentType: r.RespContentType,
+		ReqBody: r.ReqBody, RespBody: r.RespBody,
 	}
-	req.ReqBody, req.Truncated = clip(r.ReqBody, req.Truncated)
-	req.RespBody, req.Truncated = clip(r.RespBody, req.Truncated)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.keepRequest(req)
-	s.append(line{Kind: "request", Request: &req})
+	full.ID = s.nextReq
+	s.nextReq++
+	short := full
+	short.ReqBody, short.Truncated = clip(full.ReqBody, false)
+	short.RespBody, short.Truncated = clip(full.RespBody, short.Truncated)
+	s.keepRequest(short)
+	s.append(line{Kind: "request", Request: &full})
+}
+
+// RequestLog returns the full record of one request, read back from the file.
+func (s *Store) RequestLog(id int) (Request, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := os.Open(s.path)
+	if err != nil {
+		return Request{}, false, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	for sc.Scan() {
+		var l line
+		if json.Unmarshal(sc.Bytes(), &l) != nil || l.Kind != "request" || l.Request == nil {
+			continue
+		}
+		if l.Request.ID == id {
+			return *l.Request, true, nil
+		}
+	}
+	return Request{}, false, sc.Err()
 }
 
 // AddPass stores a finished pass and returns its ID.

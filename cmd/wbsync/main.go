@@ -68,6 +68,8 @@ func main() {
 		RequestsPerSecond: cfg.RequestsPerSecond,
 	}, nil)
 
+	ctl := &controller{sy: sy, st: st}
+
 	if *once {
 		if err := sy.RunPass(ctx); err != nil {
 			logger.Error("pass aborted", "error", err.Error())
@@ -100,7 +102,8 @@ func main() {
 				return false
 			}
 		},
-		Check: client.CheckMarketplace,
+		Check:   client.CheckMarketplace,
+		Control: ctl,
 	}), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		logger.Info("status page listening", "addr", cfg.StatusAddr)
@@ -118,6 +121,7 @@ func main() {
 		// Start the next pass at the next minute boundary. Ticks missed during a
 		// long pass are dropped, not queued.
 		next := time.Now().Truncate(time.Minute).Add(time.Minute)
+		st.SetNextRun(next)
 		select {
 		case <-time.After(time.Until(next)):
 		case <-trigger:

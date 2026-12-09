@@ -67,11 +67,15 @@ func Load(envFile string) (Config, error) {
 	if c.BatchSize, err = getInt("BATCH_SIZE", 1000); err != nil {
 		errs = append(errs, err)
 	}
-	if c.RequestsPerSecond, err = getFloat("REQUESTS_PER_SECOND", 1); err != nil {
+	if c.RequestsPerSecond, err = getFloat("REQUESTS_PER_SECOND", 0.25); err != nil {
 		errs = append(errs, err)
 	}
 	if c.Workers < 1 || c.BatchSize < 1 || c.RequestsPerSecond <= 0 {
 		errs = append(errs, errors.New("WORKERS, BATCH_SIZE and REQUESTS_PER_SECOND must be > 0"))
+	}
+	if c.RequestsPerSecond > 5 {
+		// WB production allows 300 requests per minute; the sandbox allows about 1.
+		errs = append(errs, errors.New("REQUESTS_PER_SECOND must be <= 5"))
 	}
 	if c.BatchSize > 1000 {
 		// WB docs: stocks is an array of 1..1000 items.

@@ -55,6 +55,25 @@ type Client struct {
 	gateGap  time.Duration
 
 	rec Recorder
+
+	timeoutMu sync.Mutex
+	timeout   time.Duration
+}
+
+// SetTimeout sets the timeout of one request. It applies to requests started after the call.
+func (c *Client) SetTimeout(d time.Duration) {
+	c.timeoutMu.Lock()
+	defer c.timeoutMu.Unlock()
+	if d <= 0 {
+		d = 60 * time.Second
+	}
+	c.timeout = d
+}
+
+func (c *Client) requestTimeout() time.Duration {
+	c.timeoutMu.Lock()
+	defer c.timeoutMu.Unlock()
+	return c.timeout
 }
 
 // Record is one request/response pair as shown in the request history.
@@ -67,6 +86,10 @@ type Record struct {
 	Error      string
 	ReqBody    string
 	RespBody   string
+	// ReqHeaders are the headers sent, with Authorization already masked.
+	ReqHeaders map[string]string
+	// RespContentType is the Content-Type of the response.
+	RespContentType string
 }
 
 // Recorder receives every request. It must be safe for concurrent use.
@@ -122,7 +145,8 @@ func New(token, contentURL, marketplaceURL, commonURL string, logger *slog.Logge
 		contentURL:     strings.TrimRight(contentURL, "/"),
 		marketplaceURL: strings.TrimRight(marketplaceURL, "/"),
 		commonURL:      strings.TrimRight(commonURL, "/"),
-		http:           &http.Client{Timeout: 60 * time.Second},
+		http:           &http.Client{},
+		timeout:        60 * time.Second,
 		log:            logger,
 	}
 }
@@ -211,6 +235,8 @@ func (c *Client) do(ctx context.Context, method, url string, body any) ([]byte, 
 	if !c.gate(ctx) {
 		return nil, ctx.Err()
 	}
+	ctx, cancel := context.WithTimeout(ctx, c.requestTimeout())
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, err
@@ -226,7 +252,7 @@ func (c *Client) do(ctx context.Context, method, url string, body any) ([]byte, 
 		c.log.Error("request failed", "method", method, "url", url,
 			"req_headers", headers(req.Header), "req_body", string(reqBody), "error", err.Error())
 		c.record(Record{Time: start, Method: method, URL: url, DurationMS: time.Since(start).Milliseconds(),
-			Error: err.Error(), ReqBody: string(reqBody)})
+			Error: err.Error(), ReqBody: string(reqBody), ReqHeaders: headers(req.Header)})
 		return nil, fmt.Errorf("%s %s: %w", method, url, err)
 	}
 	defer resp.Body.Close()
@@ -247,7 +273,8 @@ func (c *Client) do(ctx context.Context, method, url string, body any) ([]byte, 
 	)
 
 	rec := Record{Time: start, Method: method, URL: url, Status: resp.StatusCode,
-		DurationMS: time.Since(start).Milliseconds(), ReqBody: string(reqBody), RespBody: string(respBody)}
+		DurationMS: time.Since(start).Milliseconds(), ReqBody: string(reqBody), RespBody: string(respBody),
+		ReqHeaders: headers(req.Header), RespContentType: resp.Header.Get("Content-Type")}
 	if readErr != nil {
 		rec.Error = readErr.Error()
 	}
